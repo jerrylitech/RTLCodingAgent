@@ -1,4 +1,5 @@
-# Alibaba Cloud Model Studio (Bailian) OPD template.
+# Alibaba Cloud Model Studio (Bailian) optional post-RL MOPD template (off by default).
+# Used only after RL when running optional cloud OPD/MOPD; never part of default SFT -> RL.
 # Schema source: https://help.aliyun.com/zh/model-studio/opd-training-config
 # Pass teacher_model to trigger distillation; functions: null means pure Model OPD.
 # Use `make bailian-opd-plan` to resolve env overrides and validate before submit.

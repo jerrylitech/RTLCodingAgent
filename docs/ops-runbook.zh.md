@@ -13,6 +13,17 @@
   sim 墙钟 p95、reward 均值/方差与逐门通过率、eval pass@k 随时间变化。
 - Trace store：span 树批量落 Parquet（`artifacts/traces/`），供 SQL bad-case 挖掘。
 
+## 密钥与本机原生沙盒
+
+- `DASHSCOPE_API_KEY=` 填在仓库根目录 `.env`（已 gitignore，绝不提交或打印明文）。shell export 优先于
+  `.env`。`make` 会 include `.env`；直接跑 `python -m ...` 时 `rtlcodingagent/env_utils.py:env_value`
+  也会读 `.env`（测试用 `RTLCODINGAGENT_DOTENV` 改路径）。百炼 OpenAI 兼容 base URL 取
+  `DASHSCOPE_COMPATIBLE_BASE_URL`（默认 `https://dashscope.aliyuncs.com/compatible-mode/v1`）。
+- 没有 Docker 时用 `make sandbox-local` 在 `127.0.0.1:8080`（`LOCAL_SANDBOX_PORT`）起沙盒，并把
+  `.venv/bin`（cocotb）与 `LOCAL_EDA_BIN`（默认 `$(HOME)/homebrew/bin`）前置到 `PATH`，直接调用本机
+  `iverilog` / `verilator` / `yosys` / `sta`。`SANDBOX_PROM_PORT`（默认 `9100`）改 Prometheus 端口；
+  reward 的 Pushgateway 推送失败只记 debug 日志、不报错。
+
 ## SLO 与告警（`rtlcodingagent/telemetry/alerts.yml`）
 
 | 信号 | SLO | 告警 |
@@ -54,12 +65,12 @@ GROUP BY 1, 2 ORDER BY n DESC;
 不稳（正确写法在支撑集内、出现频率不对）且奖励可机械验证、任务有池子
 规模的，RL 优先。几十条原始坏例上开 RL 就是背那几十条，所以 RL 在任务池
 规模或模板化变体上才开，绝不对着二十条原始坏例开。部分正确且有验证器的
-经拒绝采样轨迹视图进入增量 SFT；工具契约 bug 不训练。
+经双仿真验证的教师轨迹视图（难题教师 SFT 或本地 Pass@2 拒绝采样）进入增量 SFT；工具契约 bug 不训练。
 
 | 级别 | 修复类别 | 时机 | 成本 |
 |---|---|---|---|
 | 1. 数据规则 / 契约 | 错标、缺字段、工具契约 bug | 永远先做 | 小时级，不训练 |
-| 2. 增量 SFT | 知识型缺口（缺模式、格式漂移）及经验证器复核的部分修复（拒绝采样轨迹视图） | 一级后仍复现 | 一次 SFT，人审 + 现有配比 |
+| 2. 增量 SFT | 知识型缺口（缺模式、格式漂移）及经验证器复核的部分修复（经验证器复核的轨迹视图） | 一级后仍复现 | 一次 SFT，人审 + 现有配比 |
 | 3. RL（GRPO/DAPO） | 探索 / 信用分配型失败，奖励可机械验证（仿真门、PPA 约束） | 能力型，奖励可查 | 在挖掘任务上一个 RL 周期 |
 
 - 绝不训练未归因的失败；每条挖掘行都记录归因（规划 / 工具 / 参数 / 判断 /

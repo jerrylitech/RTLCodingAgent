@@ -31,6 +31,8 @@ from rtlcodingagent.data.instruction_spec import (
     strip_code_fence,
 )
 from rtlcodingagent.data.normalize import module_name, normalize, parse_ports
+from rtlcodingagent.data.teacher_sft import cloud_base_url, teacher_models
+from rtlcodingagent.env_utils import env_value
 from rtlcodingagent.sandbox.client import Sandbox
 
 IN = os.environ.get("RAY_DATA_IN", "artifacts/raw.jsonl")
@@ -127,10 +129,10 @@ class Annotate:
     def __init__(self, stats):
         self.stats = stats
         self.client = OpenAI(
-            base_url=os.environ.get("TEACHER_BASE_URL", "http://localhost:8000/v1"),
-            api_key=os.environ.get("TEACHER_API_KEY", "local"),
+            base_url=cloud_base_url(),
+            api_key=env_value("DASHSCOPE_API_KEY", "local") or "local",
         )
-        self.model = os.environ.get("TEACHER_MODEL", "Qwen/Qwen3-Coder-480B-A35B-Instruct")
+        self.model = env_value("TEACHER_MODEL") or teacher_models()[0]
 
     def _ask(self, prompt: str) -> str:
         message = self.client.chat.completions.create(

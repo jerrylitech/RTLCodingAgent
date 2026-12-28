@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 
 import yaml
 
+from rtlcodingagent.data.task_difficulty import difficulty_route
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -120,6 +122,296 @@ def _py_default(text: str, name: str) -> str:
     return match.group(1) if match else "-"
 
 
+def _as_dict(value: object) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _json_text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _rollout_text(messages: list[dict]) -> str:
+    parts: list[str] = []
+    for index, message in enumerate(messages, start=1):
+        role = str(message.get("role", ""))
+        content = str(message.get("content") or "")
+        block = f"[{index}] {role}"
+        if content:
+            block += f"\n{content}"
+        tool_calls = message.get("tool_calls") or []
+        if tool_calls:
+            block += "\n" + json.dumps(tool_calls, ensure_ascii=False, indent=2)
+        if message.get("name"):
+            block += f"\nname: {message['name']}"
+        parts.append(block)
+    return "\n\n".join(parts)
+
+
+def _detail(label_en: str, label_zh: str, value: object) -> dict:
+    return {"label_en": label_en, "label_zh": label_zh, "value": str(value)}
+
+
+def _build_data_view_samples(
+    art: pathlib.Path,
+    verified_rows: list[dict],
+    split_lookup: dict[str, str],
+    student_grades: dict,
+) -> list[dict]:
+    verified_by_id = {str(row.get("id", "")): row for row in verified_rows}
+    spec_owners = [
+        (str(row.get("spec", ""))[:120], str(row.get("id", "")))
+        for row in verified_rows
+        if str(row.get("spec", "")).strip()
+    ]
+
+    def _match_task(text: str) -> str:
+        for prefix, task_id in spec_owners:
+            if prefix and prefix in text:
+                return task_id
+        return ""
+
+    rollouts: dict[str, str] = {}
+    for item in _read_jsonl(art / "sft" / "trajectories" / "train.jsonl"):
+        task_id = str(item.get("task_id", ""))
+        messages = [m for m in item.get("messages") or [] if isinstance(m, dict)]
+        if task_id and task_id not in rollouts and messages:
+            rollouts[task_id] = _rollout_text(messages)
+
+    samples: list[dict] = []
+    for row in verified_rows:
+        task_id = str(row.get("id", ""))
+        scope = str(row.get("module_scope") or "unknown")
+        split = split_lookup.get(task_id, "unassigned")
+        quality = row.get("tb_quality") or {}
+        coverage = quality.get("coverage_score")
+        mutation = (quality.get("mutation") or {}).get("score")
+        coverage_text = f"{float(coverage):.2f}" if isinstance(coverage, (int, float)) else "-"
+        mutation_text = f"{float(mutation):.2f}" if isinstance(mutation, (int, float)) else "-"
+        grade = student_grades.get(task_id) or {}
+        student_diff = str(grade.get("difficulty") or "unrated")
+        allocation = difficulty_route(student_diff)
+        student_pass = f"{grade['passes']}/{grade['samples']}" if grade.get("samples") else "-"
+        spec_text = str(row.get("spec", ""))
+        rtl_text = str(row.get("rtl", ""))
+        tb_text = str(row.get("tb", ""))
+        samples.append(
+            {
+                "sample_id": f"verified:{task_id}",
+                "facets": {
+                    "pool": "verified",
+                    "scope": scope,
+                    "split": split,
+                    "allocation": allocation,
+                    "difficulty": student_diff,
+                    "tb_kind": str(row.get("tb_kind") or "unknown"),
+                },
+                "cells": {
+                    "id": task_id,
+                    "pool": "verified",
+                    "module": str(row.get("module", "")),
+                    "scope": scope,
+                    "allocation": allocation,
+                    "split": split,
+                    "difficulty": student_diff,
+                    "student_pass": student_pass,
+                    "size": f"{len(rtl_text):,}",
+                },
+                "details": [
+                    _detail("Pool", "数据池", "verified"),
+                    _detail("Task ID", "任务 ID", task_id),
+                    _detail("Source", "来源", str(row.get("source", ""))),
+                    _detail("Module", "模块", str(row.get("module", ""))),
+                    _detail("Scope", "范围", scope),
+                    _detail("Allocation", "分配", allocation),
+                    _detail("Split", "切分", split),
+                    _detail("Spec status", "规格状态", str(row.get("spec_status", ""))),
+                    _detail("Difficulty", "学生难度", student_diff),
+                    _detail("Student passes", "学生通过数", student_pass),
+                    _detail("Testbench kind", "测试平台类型", str(row.get("tb_kind", ""))),
+                    _detail("Coverage score", "覆盖率分数", coverage_text),
+                    _detail("Mutation score", "变异分数", mutation_text),
+                    _detail("Spec chars", "规格字符", f"{len(spec_text):,}"),
+                    _detail("Design code chars", "设计代码 字符", f"{len(rtl_text):,}"),
+                    _detail("License", "许可证", str(row.get("license", ""))),
+                    _detail("Design code", "设计代码", rtl_text),
+                    _detail("Spec", "规格", spec_text),
+                    _detail("Test code", "测试代码", tb_text),
+                ],
+            }
+        )
+
+    for index, item in enumerate(_read_jsonl(art / "sft" / "train_set.jsonl"), start=1):
+        messages = [m for m in item.get("messages") or [] if isinstance(m, dict)]
+        if not messages:
+            continue
+        user = next(
+            (str(m.get("content") or "") for m in messages if m.get("role") == "user"),
+            "",
+        )
+        assistant_messages = [
+            str(m.get("content") or "")
+            for m in messages
+            if m.get("role") == "assistant" and str(m.get("content") or "").strip()
+        ]
+        assistant = assistant_messages[-1] if assistant_messages else ""
+        user_chars = sum(
+            len(str(m.get("content") or "")) for m in messages if m.get("role") == "user"
+        )
+        assistant_chars = sum(
+            len(str(m.get("content") or "")) for m in messages if m.get("role") == "assistant"
+        )
+        task_id = _match_task(user)
+        vrow = verified_by_id.get(task_id, {})
+        scope = str(vrow.get("module_scope") or "single-module")
+        module = str(vrow.get("module") or "-")
+        split = split_lookup.get(task_id, "train")
+        student_diff = str(
+            (student_grades.get(task_id) or {}).get("difficulty") or "unrated"
+        )
+        student_pass_grade = student_grades.get(task_id) or {}
+        student_pass = (
+            f"{student_pass_grade['passes']}/{student_pass_grade['samples']}"
+            if student_pass_grade.get("samples")
+            else "-"
+        )
+        samples.append(
+            {
+                "sample_id": f"sft:{index}",
+                "facets": {
+                    "pool": "sft",
+                    "scope": scope,
+                    "split": split,
+                    "allocation": "sft",
+                    "difficulty": student_diff,
+                    "tb_kind": "cocotb",
+                },
+                "cells": {
+                    "id": task_id or f"sft-{index}",
+                    "pool": "sft",
+                    "module": module,
+                    "scope": scope,
+                    "allocation": "sft",
+                    "split": split,
+                    "difficulty": student_diff,
+                    "student_pass": student_pass,
+                    "size": f"{assistant_chars:,}",
+                },
+                "details": [
+                    _detail("Pool", "数据池", "sft"),
+                    _detail("Row", "行号", index),
+                    _detail("Task ID", "任务 ID", task_id or "-"),
+                    _detail("Module", "模块", module),
+                    _detail("Scope", "范围", scope),
+                    _detail("Allocation", "分配", "sft"),
+                    _detail("Split", "切分", split),
+                    _detail("Difficulty", "学生难度", student_diff),
+                    _detail("Messages", "消息数", len(messages)),
+                    _detail("User chars", "user 字符数", user_chars),
+                    _detail("Assistant chars", "assistant 字符数", assistant_chars),
+                    _detail("User message", "user 消息", user),
+                    _detail("Assistant message / code", "assistant 消息 / 设计代码", assistant),
+                    _detail("Full rollout", "完整 rollout", _rollout_text(messages)),
+                ],
+            }
+        )
+
+    for split in ("train", "val", "test"):
+        rl_rows = _parquet_rows(art / "rl" / f"{split}.parquet")
+        if not rl_rows:
+            rl_rows = _read_jsonl(art / "rl" / f"{split}.swift.jsonl")
+        for index, item in enumerate(rl_rows, start=1):
+            extra = _as_dict(item.get("extra_info"))
+            reward = _as_dict(item.get("reward_model"))
+            prompt = item.get("prompt")
+            prompt_text = _json_text(prompt) if prompt is not None else ""
+            ground_truth = reward.get("ground_truth", "")
+            ground_truth_text = _json_text(ground_truth)
+            raw_instance = extra.get("instance_json")
+            instance_obj = _as_dict(raw_instance)
+            instance_id = str(
+                extra.get("instance_id") or instance_obj.get("id") or ""
+            )
+            task_id = (
+                str(instance_obj.get("id") or instance_obj.get("task_id") or "")
+                or _match_task(prompt_text)
+                or instance_id
+            )
+            vrow = verified_by_id.get(task_id, {})
+            scope = str(vrow.get("module_scope") or "single-module")
+            module = str(vrow.get("module") or "-")
+            task_split = split_lookup.get(task_id, split)
+            student_diff = str(
+                (student_grades.get(task_id) or {}).get("difficulty") or "medium"
+            )
+            student_pass_grade = student_grades.get(task_id) or {}
+            student_pass = (
+                f"{student_pass_grade['passes']}/{student_pass_grade['samples']}"
+                if student_pass_grade.get("samples")
+                else "-"
+            )
+            rollout_text = rollouts.get(instance_id) or rollouts.get(task_id) or ""
+            samples.append(
+                {
+                    "sample_id": f"rl:{split}:{index}",
+                    "facets": {
+                        "pool": "rl",
+                        "scope": scope,
+                        "split": split,
+                        "allocation": "rl",
+                        "difficulty": student_diff,
+                        "tb_kind": "cocotb",
+                    },
+                    "cells": {
+                        "id": instance_id or task_id or f"rl-{index}",
+                        "pool": "rl",
+                        "module": module,
+                        "scope": scope,
+                        "allocation": "rl",
+                        "split": split,
+                        "difficulty": student_diff,
+                        "student_pass": student_pass,
+                        "size": f"{len(prompt_text):,}",
+                    },
+                    "details": [
+                        _detail("Pool", "数据池", "rl"),
+                        _detail("Row", "行号", index),
+                        _detail("Task ID", "任务 ID", task_id or instance_id or "-"),
+                        _detail("instance_id", "instance_id", instance_id),
+                        _detail("Module", "模块", module),
+                        _detail("Scope", "范围", scope),
+                        _detail("Allocation", "分配", "rl"),
+                        _detail("Split", "切分", split),
+                        _detail("RL split", "RL 切分", split),
+                        _detail("Task split", "任务切分", task_split),
+                        _detail("Difficulty", "学生难度", student_diff),
+                        _detail("data_source", "data_source", item.get("data_source", "")),
+                        _detail("ability", "ability", item.get("ability", "")),
+                        _detail("Prompt", "Prompt", prompt_text),
+                        _detail("ground_truth", "ground_truth", ground_truth_text),
+                        _detail("reward_model", "reward_model", _json_text(reward)),
+                        _detail(
+                            "Original task",
+                            "原始任务",
+                            _json_text(instance_obj) if instance_obj else _json_text(extra),
+                        ),
+                        _detail("Rollout", "Rollout", rollout_text or "-"),
+                        _detail("extra_info", "extra_info", _json_text(extra)),
+                    ],
+                }
+            )
+    return samples
+
+
 def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
     """Read the local offline data artifacts into render-ready tables and KPIs."""
     base = pathlib.Path(root) if root is not None else ROOT
@@ -141,10 +433,35 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
     sample_total = sum(_int(v.get("samples", 0)) for v in traj_stats.values())
     pass_total = sum(_int(v.get("passes", 0)) for v in traj_stats.values())
     difficulties = {"easy": 0, "medium": 0, "hard": 0}
+    sample_ns = set()
     for stats in traj_stats.values():
         name = str(stats.get("difficulty", ""))
         if name in difficulties:
             difficulties[name] += 1
+        if stats.get("samples"):
+            sample_ns.add(int(stats["samples"]))
+    pass_k_label = f"Pass@{sample_ns.pop()}" if len(sample_ns) == 1 else "Pass@k"
+
+    # Student difficulty comes exclusively from student-sampled task_grades.json.
+    student_grades_raw = _read_json(art / "difficulty" / "task_grades.json")
+    student_grades = {
+        str(k): v
+        for k, v in student_grades_raw.items()
+        if isinstance(v, dict) and v.get("role") != "example"
+    }
+    student_summary = _read_json(art / "difficulty" / "summary.json")
+    student_scheme = str(student_summary.get("scheme") or "pass@3")
+    student_k_label = f"Pass@{student_scheme.rsplit(chr(64), 1)[-1]}"
+    student_model_name = str(
+        student_summary.get("model") or next(iter(student_grades.values()), {}).get("model", "")
+    )
+    student_quant = str(student_summary.get("quantization") or "")
+    student_label = f"{student_model_name} ({student_quant})" if student_quant else student_model_name
+    student_difficulties = {"easy": 0, "medium": 0, "hard": 0}
+    for g in student_grades.values():
+        d = str(g.get("difficulty") or "")
+        if d in student_difficulties:
+            student_difficulties[d] += 1
 
     rl_counts: dict[str, int] = {}
     for split in ("train", "val", "test"):
@@ -167,11 +484,10 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
     spec_lengths: list[int] = []
     rtl_lengths: list[int] = []
     sample_rows = []
-    browser_samples = []
     annotated_rows = _read_jsonl(art / "annotated.jsonl")
     aligned_rows = _read_jsonl(art / "aligned.jsonl")
     align_lookup = {str(row.get("id", "")): bool(row.get("align_ok")) for row in aligned_rows}
-    for row in verified_rows[:16]:
+    for row in verified_rows:
         scope = str(row.get("module_scope") or "unknown")
         scopes[scope] = scopes.get(scope, 0) + 1
         quality = row.get("tb_quality") or {}
@@ -189,115 +505,27 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
         split = split_lookup.get(task_id, "unassigned")
         coverage_text = f"{float(coverage):.2f}" if isinstance(coverage, (int, float)) else "-"
         mutation_text = f"{float(mutation):.2f}" if isinstance(mutation, (int, float)) else "-"
+        grade = student_grades.get(task_id) or {}
+        student_diff = str(grade.get("difficulty") or "unrated")
+        student_pass = (
+            f"{grade['passes']}/{grade['samples']}" if grade.get("samples") else "-"
+        )
         sample = {
             "id": task_id,
             "module": str(row.get("module", "")),
             "scope": scope,
             "split": split,
+            "student_pass": student_pass,
+            "difficulty": student_diff,
             "coverage": coverage_text,
             "mutation": mutation_text,
             "spec_chars": f"{spec_len:,}",
             "rtl_chars": f"{rtl_len:,}",
         }
         sample_rows.append(sample)
-        browser_samples.append(
-            {
-                "sample_id": task_id,
-                "facets": {
-                    "scope": scope,
-                    "split": split,
-                    "tb_kind": str(row.get("tb_kind") or "unknown"),
-                },
-                "cells": sample,
-                "details": [
-                    {
-                        "label_en": "Task ID",
-                        "label_zh": "任务 ID",
-                        "value": task_id,
-                    },
-                    {
-                        "label_en": "Source",
-                        "label_zh": "来源",
-                        "value": str(row.get("source", "")),
-                    },
-                    {
-                        "label_en": "Module",
-                        "label_zh": "模块",
-                        "value": sample["module"],
-                    },
-                    {
-                        "label_en": "Scope",
-                        "label_zh": "范围",
-                        "value": scope,
-                    },
-                    {
-                        "label_en": "Split",
-                        "label_zh": "切分",
-                        "value": split,
-                    },
-                    {
-                        "label_en": "Spec status",
-                        "label_zh": "规格状态",
-                        "value": str(row.get("spec_status", "")),
-                    },
-                    {
-                        "label_en": "Difficulty",
-                        "label_zh": "难度",
-                        "value": str(row.get("difficulty", "")),
-                    },
-                    {
-                        "label_en": "Testbench kind",
-                        "label_zh": "测试平台类型",
-                        "value": str(row.get("tb_kind", "")),
-                    },
-                    {
-                        "label_en": "Coverage score",
-                        "label_zh": "覆盖率分数",
-                        "value": coverage_text,
-                    },
-                    {
-                        "label_en": "Mutation score",
-                        "label_zh": "变异分数",
-                        "value": mutation_text,
-                    },
-                    {
-                        "label_en": "Spec chars",
-                        "label_zh": "规格字符",
-                        "value": sample["spec_chars"],
-                    },
-                    {
-                        "label_en": "Design code chars",
-                        "label_zh": "设计代码 字符",
-                        "value": sample["rtl_chars"],
-                    },
-                    {
-                        "label_en": "License",
-                        "label_zh": "许可证",
-                        "value": str(row.get("license", "")),
-                    },
-                    {
-                        "label_en": "Design code",
-                        "label_zh": "设计代码",
-                        "value": str(row.get("rtl", "")),
-                    },
-                    {
-                        "label_en": "Spec",
-                        "label_zh": "规格",
-                        "value": str(row.get("spec", "")),
-                    },
-                    {
-                        "label_en": "Test code",
-                        "label_zh": "测试代码",
-                        "value": str(row.get("tb", "")),
-                    },
-                ],
-            }
-        )
-
-    tool_turn_counts: dict[int, int] = {}
-    for stats in traj_stats.values():
-        turns = _int(stats.get("tool_turns", 0))
-        tool_turn_counts[turns] = tool_turn_counts.get(turns, 0) + 1
+    browser_samples = _build_data_view_samples(
+        art, verified_rows, split_lookup, student_grades
+    )
 
     split_total = sum(sft_counts.values())
     avg_coverage = sum(coverage_values) / len(coverage_values) if coverage_values else 0.0
@@ -327,24 +555,44 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
             "label_zh": "SFT 训练集",
             "value": str(sft_train_set),
             "unit": "rows",
-            "sub_en": f"{sft_counts['train']} plain + {trajectories} rejection-sampled trajectories",
-            "sub_zh": f"{sft_counts['train']} 条 plain + {trajectories} 条拒绝采样轨迹",
+            "sub_en": f"{sft_counts['train']} plain + {trajectories} teacher rejection-sampled trajectories",
+            "sub_zh": f"{sft_counts['train']} 条 plain + {trajectories} 条教师拒绝采样轨迹",
             "status": "ok" if sft_train_set else "warn",
         },
         {
-            "label_en": "Rejection sampling",
-            "label_zh": "拒绝采样",
+            "label_en": "Student Pass@k",
+            "label_zh": "学生 Pass@k",
+            "value": f"{len(student_grades)} / {verified}",
+            "unit": "graded",
+            "sub_en": (
+                f"{student_scheme} on {student_label or 'student'} | easy {student_difficulties['easy']} "
+                f"| medium {student_difficulties['medium']} | hard {student_difficulties['hard']} "
+                "(medium->RL, hard->SFT, easy discarded)"
+                if student_grades
+                else "not measured on student yet | serve student + make grade-difficulty (or grade-difficulty-local)"
+            ),
+            "sub_zh": (
+                f"{student_label or '学生'} {student_scheme} | 简单 {student_difficulties['easy']} "
+                f"| 中等 {student_difficulties['medium']} | 困难 {student_difficulties['hard']}（中进RL、难SFT、易舍弃）"
+                if student_grades
+                else "尚未在学生模型上实测 | 启动学生端点后运行 make grade-difficulty（本地测试 grade-difficulty-local）"
+            ),
+            "status": "ok" if student_grades else "warn",
+        },
+        {
+            "label_en": "Teacher rollout pass",
+            "label_zh": "教师 rollout 通过",
             "value": f"{pass_total} / {sample_total}",
             "unit": "",
             "sub_en": (
-                f"G=2 | easy {difficulties['easy']} | medium {difficulties['medium']} "
-                f"| hard {difficulties['hard']}"
+                f"teacher model {pass_k_label} rejection stats (not student difficulty) "
+                f"| teacher easy {difficulties['easy']} | medium {difficulties['medium']} | hard {difficulties['hard']}"
             ),
             "sub_zh": (
-                f"G=2 | 简单 {difficulties['easy']} | 中等 {difficulties['medium']} "
-                f"| 困难 {difficulties['hard']}"
+                f"教师模型 {pass_k_label} 拒绝采样统计（非学生难度） "
+                f"| 教师易 {difficulties['easy']} | 中 {difficulties['medium']} | 难 {difficulties['hard']}"
             ),
-            "status": "ok" if pass_total else "warn",
+            "status": "info",
         },
         {
             "label_en": "RL task pool",
@@ -442,21 +690,79 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
         ],
     )
 
+    student_pass_by_id: dict[str, tuple[str, str, str]] = {}
+    for vrow in verified_rows:
+        tid = str(vrow.get("id", ""))
+        g = student_grades.get(tid) or {}
+        student_pass_by_id[tid] = (
+            (f"{g['passes']}/{g['samples']}" if g.get("samples") else "-"),
+            (f"{100.0 * float(g.get('pass_rate', 0.0)):.1f}%" if g.get("samples") else "-"),
+            str(g.get("difficulty") or "unrated"),
+        )
+    verified_by_split = {"train": 0, "val": 0, "test": 0}
+    student_by_split: dict[str, dict[str, int]] = {
+        split: {"easy": 0, "medium": 0, "hard": 0} for split in ("train", "val", "test")
+    }
+    for vrow in verified_rows:
+        tid = str(vrow.get("id", ""))
+        sp = split_lookup.get(tid, "unassigned")
+        if sp in verified_by_split:
+            verified_by_split[sp] += 1
+            d = str((student_grades.get(tid) or {}).get("difficulty") or "")
+            if d in student_by_split[sp]:
+                student_by_split[sp][d] += 1
+
     splits = _table(
         [
             _col("split", "split", "切分"),
-            _col("sft", "SFT rows", "SFT 行数"),
-            _col("rl", "RL rows", "RL 行数"),
+            _col("verified", "verified tasks", "验证任务数"),
+            _col("sft", "SFT view rows", "SFT 视图行数"),
+            _col("rl", "RL parquet rows", "RL parquet 行数"),
+            _col("student_mix", "student difficulty", "学生难度分布"),
             _col("note", "note", "说明"),
         ],
         [
             {
                 "split": split,
-                "sft": f"{sft_counts[split]:,}",
+                "verified": f"{verified_by_split[split]:,}",
+                "sft": f"{(sft_train_set if split == 'train' else sft_counts[split]):,}",
                 "rl": f"{rl_counts[split]:,}",
-                "note": "plain SFT view" if split != "train" else "plain + trajectories",
+                "student_mix": (
+                    f"easy {student_by_split[split]['easy']} | "
+                    f"medium {student_by_split[split]['medium']} | "
+                    f"hard {student_by_split[split]['hard']}"
+                ),
+                "note": (
+                    "SFT = plain + teacher trajectories | RL pool = student medium tasks"
+                    if split == "train"
+                    else "held-out split (RL rows only when medium tasks fall in this split)"
+                ),
             }
             for split in ("train", "val", "test")
+        ],
+    )
+
+    student_difficulty_table = _table(
+        [
+            _col("id", "task", "任务", "code"),
+            _col("module", "module", "模块"),
+            _col("allocation", "allocation", "分配", "pill"),
+            _col("split", "split", "切分"),
+            _col("pass", "pass", "通过数"),
+            _col("pass_rate", "pass rate", "通过率"),
+            _col("difficulty", "difficulty", "难度", "pill"),
+        ],
+        [
+            {
+                "id": str(vrow.get("id", "")),
+                "module": str(vrow.get("module", "")),
+                "allocation": difficulty_route(student_pass_by_id[str(vrow.get("id", ""))][2]),
+                "split": split_lookup.get(str(vrow.get("id", "")), "unassigned"),
+                "pass": student_pass_by_id[str(vrow.get("id", ""))][0],
+                "pass_rate": student_pass_by_id[str(vrow.get("id", ""))][1],
+                "difficulty": student_pass_by_id[str(vrow.get("id", ""))][2],
+            }
+            for vrow in verified_rows
         ],
     )
 
@@ -466,6 +772,8 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
             _col("module", "module", "模块"),
             _col("scope", "scope", "范围"),
             _col("split", "split", "切分"),
+            _col("student_pass", "student pass", "学生通过"),
+            _col("difficulty", "difficulty", "学生难度"),
             _col("coverage", "coverage", "覆盖率"),
             _col("mutation", "mutation", "变异分数"),
             _col("spec_chars", "spec chars", "规格字符"),
@@ -476,8 +784,8 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
 
     profile_charts = [
         {
-            "title_en": "Module scope (verified corpus)",
-            "title_zh": "模块范围（已验证语料）",
+            "title_en": "Module-level distribution",
+            "title_zh": "模块级别分布",
             "bins": [
                 {"label": "single-module", "count": scopes.get("single-module", 0)},
                 {"label": "multi-module", "count": scopes.get("multi-module", 0)},
@@ -497,40 +805,48 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
             "color": "#8250df",
         },
         {
-            "title_en": "Rejection-sampling difficulty (train)",
-            "title_zh": "拒绝采样难度（训练集）",
+            "title_en": f"Student {student_k_label} difficulty",
+            "title_zh": f"学生 {student_k_label} 难度",
             "bins": [
-                {"label": "easy", "count": difficulties["easy"]},
-                {"label": "medium", "count": difficulties["medium"]},
-                {"label": "hard", "count": difficulties["hard"]},
+                {"label": "easy", "count": student_difficulties["easy"]},
+                {"label": "medium", "count": student_difficulties["medium"]},
+                {"label": "hard", "count": student_difficulties["hard"]},
+                *(
+                    [{"label": "unrated", "count": max(0, verified - len(student_grades))}]
+                    if verified > len(student_grades)
+                    else []
+                ),
             ],
             "color": "#bf8700",
-        },
-        {
-            "title_en": "Tool turns per train task",
-            "title_zh": "每个训练任务的工具轮数",
-            "bins": [
-                {"label": f"{turns} turns", "count": count}
-                for turns, count in sorted(tool_turn_counts.items())
-            ],
-            "color": "#cf222e",
         },
     ]
 
     dataset = {
-        "title_en": "Verified corpus (this local run)",
-        "title_zh": "已验证语料（本轮本地运行）",
+        "key": "rtl-data-view",
+        "title_en": "Data view",
+        "title_zh": "数据视图",
         "columns": [
             _col("id", "task", "任务", "id"),
+            _col("pool", "pool", "数据池", "pill"),
             _col("module", "module", "模块", "code"),
             _col("scope", "scope", "范围", "pill"),
+            _col("allocation", "allocation", "分配", "pill"),
             _col("split", "split", "切分", "pill"),
-            _col("coverage", "coverage", "覆盖率", "num"),
-            _col("mutation", "mutation", "变异分数", "num"),
-            _col("spec_chars", "spec chars", "规格字符", "num"),
-            _col("rtl_chars", "Design code chars", "设计代码 字符", "num"),
+            _col("difficulty", "student difficulty", "学生难度", "pill"),
+            _col("student_pass", "student pass", "学生通过", "code"),
+            _col("size", "chars", "字符数", "num"),
         ],
         "filters": [
+            {
+                "key": "pool",
+                "label_en": "Pool",
+                "label_zh": "数据池",
+                "options": [
+                    {"value": "verified", "label_en": "verified", "label_zh": "已验证语料"},
+                    {"value": "sft", "label_en": "sft", "label_zh": "SFT 训练集"},
+                    {"value": "rl", "label_en": "rl", "label_zh": "RL 任务池"},
+                ],
+            },
             {
                 "key": "scope",
                 "label_en": "Scope",
@@ -538,6 +854,17 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
                 "options": [
                     {"value": "single-module", "label_en": "single-module", "label_zh": "单模块"},
                     {"value": "multi-module", "label_en": "multi-module", "label_zh": "多模块"},
+                ],
+            },
+            {
+                "key": "allocation",
+                "label_en": "Allocation",
+                "label_zh": "分配",
+                "options": [
+                    {"value": "sft", "label_en": "sft", "label_zh": "sft"},
+                    {"value": "rl", "label_en": "rl", "label_zh": "rl"},
+                    {"value": "discard", "label_en": "discard", "label_zh": "discard"},
+                    {"value": "unrated", "label_en": "unrated", "label_zh": "unrated"},
                 ],
             },
             {
@@ -551,6 +878,17 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
                 ],
             },
             {
+                "key": "difficulty",
+                "label_en": "Student difficulty",
+                "label_zh": "学生难度",
+                "options": [
+                    {"value": "easy", "label_en": "easy", "label_zh": "简单（舍弃）"},
+                    {"value": "medium", "label_en": "medium", "label_zh": "中等（进 RL）"},
+                    {"value": "hard", "label_en": "hard", "label_zh": "困难（SFT）"},
+                    {"value": "unrated", "label_en": "unrated", "label_zh": "未评级"},
+                ],
+            },
+            {
                 "key": "tb_kind",
                 "label_en": "Testbench",
                 "label_zh": "测试平台",
@@ -558,8 +896,8 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
             },
         ],
         "samples": browser_samples,
-        "empty_text_en": "No verified rows in artifacts/verified.jsonl",
-        "empty_text_zh": "artifacts/verified.jsonl 中没有验证行",
+        "empty_text_en": "No rows in verified, SFT train_set, or RL pool artifacts",
+        "empty_text_zh": "verified、SFT train_set 或 RL 池产物中没有行",
     }
 
     mix_rows = [
@@ -633,7 +971,9 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
                 "module": str(row.get("module", "")),
                 "scope": str(row.get("module_scope", "")),
                 "spec_status": str(row.get("spec_status", "")),
-                "difficulty": str(row.get("difficulty", "")),
+                "difficulty": str(
+                    (student_grades.get(task_id) or {}).get("difficulty") or "unrated"
+                ),
                 "ports": str(port_count),
                 "align_ok": "true" if align_lookup.get(task_id, False) else "false",
                 "split": split_lookup.get(task_id, "unassigned"),
@@ -686,7 +1026,7 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
                 _col("module", "module", "模块"),
                 _col("scope", "scope", "范围"),
                 _col("spec_status", "spec status", "规格状态"),
-                _col("difficulty", "difficulty", "难度"),
+                _col("difficulty", "student difficulty", "学生难度"),
                 _col("ports", "ports", "端口数", "num"),
                 _col("align_ok", "align ok", "对齐通过"),
                 _col("split", "split", "切分"),
@@ -695,11 +1035,147 @@ def build_actual_data_snapshot(root: pathlib.Path | None = None) -> dict:
         ),
     }
 
+    budget_path = ROOT / "data" / "dataset-budget.yaml"
+    budget_mixing: dict = {}
+    if budget_path.exists():
+        budget_mixing = (yaml.safe_load(budget_path.read_text(encoding="utf-8")) or {}).get(
+            "mixing", {}
+        )
+    bucket_targets = budget_mixing.get("rl_task_bucket_share", {})
+    form_targets = budget_mixing.get("sft_form_token_share", {})
+
+    def _task_bucket(row: dict) -> str:
+        kind = str(row.get("task_type") or row.get("kind") or "").strip()
+        if kind in {"tb-gen", "cov-close"}:
+            return "DV"
+        if kind in {"syn-recipe", "sta-fix"}:
+            return "SYN+STA"
+        if kind in {"rtl-gen", "rtl-repair"}:
+            return "DE"
+        return "DE" if str(row.get("spec", "")).startswith("Top-level module") else "other"
+
+    bucket_by_id = {str(r.get("id")): _task_bucket(r) for r in verified_rows}
+    corpus_bucket_counts = {b: 0 for b in ("DE", "DV", "SYN+STA", "other")}
+    for b in bucket_by_id.values():
+        corpus_bucket_counts[b] += 1
+    rl_bucket_counts = {b: 0 for b in ("DE", "DV", "SYN+STA", "other")}
+    for split in ("train", "val", "test"):
+        for item in _parquet_rows(art / "rl" / f"{split}.parquet"):
+            tid = str((item.get("extra_info") or {}).get("id") or "")
+            rl_bucket_counts[bucket_by_id.get(tid, "DE")] += 1
+
+    target_labels = {
+        "DE": f"{float(bucket_targets.get('DE', 0.6)):.0%}",
+        "DV": f"{float(bucket_targets.get('DV', 0.2)):.0%}",
+        "SYN+STA": f"{float(bucket_targets.get('SYN_STA', 0.15)):.0%}",
+        "other": f"{float(bucket_targets.get('other', 0.05)):.0%}",
+    }
+    bucket_meta = {
+        "DE": "rtl-gen (spec → RTL) | rtl-repair (bug + RTL → patch)",
+        "DV": "tb-gen (RTL → cocotb/UVM TB) | cov-close (coverage gap → directed test)",
+        "SYN+STA": "syn-recipe (constraints → synthesis script) | sta-fix (timing violation → ECO)",
+        "other": "ip-integ and other admitted buckets (DFT/PD/K-lib roadmap excluded)",
+    }
+    bucket_notes = {
+        "DE": "Current corpus is 100% DE rtl-gen; DV/SYN+STA need corpus expansion",
+        "DV": "Admitted taxonomy task, 0 tasks in local verified pool",
+        "SYN+STA": "Admitted taxonomy task, 0 tasks in local verified pool",
+        "other": "roadmap buckets are not mixed until sandbox adapters land",
+    }
+    task_bucket_mix = _table(
+        [
+            _col("bucket", "bucket", "任务桶", "code"),
+            _col("sub_tasks", "sub-tasks (input -> output)", "子任务（输入 → 输出）"),
+            _col("target", "target token share", "起始 token 配比", "num"),
+            _col("rl_pool", "RL pool tasks", "当前 RL 池（任务数）", "num"),
+            _col("corpus", "verified corpus tasks", "当前语料（任务数）", "num"),
+            _col("note", "status", "现状说明"),
+        ],
+        [
+            {
+                "bucket": b,
+                "sub_tasks": bucket_meta[b],
+                "target": target_labels[b],
+                "rl_pool": f"{rl_bucket_counts[b]} ({rl_bucket_counts[b] / max(1, rl_total):.1%})",
+                "corpus": f"{corpus_bucket_counts[b]} ({corpus_bucket_counts[b] / max(1, verified):.1%})",
+                "note": bucket_notes[b],
+            }
+            for b in ("DE", "DV", "SYN+STA", "other")
+        ],
+    )
+
+    plain_rows = sft_counts["train"]
+    traj_rows = trajectories
+    sft_source_mix = _table(
+        [
+            _col("source", "source view", "来源视图", "code"),
+            _col("rows", "rows in train_set", "当前行数", "num"),
+            _col("share", "current row share", "当前行数占比", "num"),
+            _col("target", "plan token share", "规划 token 配比"),
+            _col("note", "role", "定位说明"),
+        ],
+        [
+            {
+                "source": "sft/train.jsonl (plain)",
+                "rows": f"{plain_rows:,}",
+                "share": f"{plain_rows / max(1, sft_train_set):.1%}",
+                "target": f"plain {float(form_targets.get('plain', 0.35)):.0%}",
+                "note": "Local train-split plain answers (local fallback view)",
+            },
+            {
+                "source": "sft/trajectories/train.jsonl (rejection)",
+                "rows": f"{traj_rows:,}",
+                "share": f"{traj_rows / max(1, sft_train_set):.1%}",
+                "target": f"rejection {float(form_targets.get('rejection', 0.15)):.0%}",
+                "note": "Local rejection-sampled passing trajectories (local fallback view)",
+            },
+            {
+                "source": "teacher_hard/train.jsonl (cloud teachers)",
+                "rows": "0 in local snapshot",
+                "share": "not active in local train_set",
+                "target": "teacher-hard default = 100% when present; plan CoT/TIR shares: "
+                f"CoT-IFT {float(form_targets.get('coT_IFT', 0.35)):.0%} | "
+                f"TIR-IFT {float(form_targets.get('tir_IFT', 0.15)):.0%}",
+                "note": "SFT_DATA_MODE=teacher-hard uses verified hard-task teacher trajectories",
+            },
+        ],
+    )
+
+    mixing_concepts = _table(
+        [
+            _col("term", "concept", "概念"),
+            _col("definition", "what it means", "含义与本项目口径"),
+        ],
+        [
+            {
+                "term": "Data ratio unit (token share)",
+                "definition": "Share of training tokens in one epoch, not row count; plain answers and multi-turn tool traces cost very different tokens.",
+            },
+            {
+                "term": "Cross-task bucket mixing",
+                "definition": "Mixing different IC task families (DE design, DV verification, SYN+STA synthesis/timing, other admitted tasks) inside the same training stage.",
+            },
+            {
+                "term": "Difficulty routing vs mixing",
+                "definition": "Pass@k difficulty assigns a task to sft, rl or discard. RL trains only on medium tasks because all-pass or all-fail GRPO groups have near-zero advantage.",
+            },
+            {
+                "term": "Golden ratio",
+                "definition": "No universal golden ratio exists. Percentages above are ablation starting points from docs/dataset-budget.md and must be re-tuned from eval Pass@k and RL reward curves.",
+            },
+        ],
+    )
+
     return {
         "available": verified > 0,
         "kpis": kpis,
         "stages": stages,
         "splits": splits,
+        "student_difficulty": student_difficulty_table,
+        "student_scheme_label": student_k_label,
+        "mixing_concepts": mixing_concepts,
+        "task_bucket_mix": task_bucket_mix,
+        "sft_source_mix": sft_source_mix,
         "samples": samples,
         "dataset_browser": dataset,
         "profile_charts": profile_charts,
@@ -774,7 +1250,7 @@ def build_actual_training_snapshot(root: pathlib.Path | None = None) -> dict:
 
     sft_rows = [
         {
-            "method": "verl fsdp_sft_trainer",
+            "method": "ms-swift QLoRA 4-bit",
             "config": "rtlcodingagent/train/configs/sft.yaml",
             "model": _config_model(sft_cfg),
             "data": (
@@ -786,15 +1262,15 @@ def build_actual_training_snapshot(root: pathlib.Path | None = None) -> dict:
             "status": "configured" if sft_cfg else "missing",
         },
         {
-            "method": "ms-swift ZeRO-3",
+            "method": "ms-swift ZeRO-3 (full option)",
             "config": "rtlcodingagent/train/swift_sft.sh",
-            "model": "XiaomiMiMo/MiMo-V2.6-Pro",
+            "model": "Qwen/Qwen3.5-9B (SFT_MODE=full)",
             "data": (
                 f"artifacts/sft/train_set.jsonl ({sft_train_rows} rows) | "
                 f"val.jsonl ({sft_val_rows} rows)"
             ),
             "lr": "1.0e-5",
-            "scale": "8 nodes x 8 GPUs",
+            "scale": "SFT_MODE=full (default QLoRA 4-bit)",
             "status": "configured" if (config_dir / "zero3.json").exists() else "missing",
         },
     ]
@@ -947,7 +1423,7 @@ def build_actual_training_snapshot(root: pathlib.Path | None = None) -> dict:
                     "label_zh": "本地 OPSD",
                     "value": "not run",
                     "unit": "",
-                    "sub_en": "make train-opsd-local | cached 7B 4bit MLX model",
+                    "sub_en": "make train-opsd-local | cached 4bit MLX model",
                     "sub_zh": "make train-opsd-local | 缓存 7B 4bit MLX 模型",
                     "status": "warn",
                 }
@@ -1278,18 +1754,19 @@ def build_actual_inference_snapshot(root: pathlib.Path | None = None) -> dict:
     )
 
     rollout_rows = []
-    opd_cfg_text = _read_text(base / "rtlcodingagent" / "train" / "configs" / "opd.yaml")
+    rl_cfg_text = _read_text(base / "rtlcodingagent" / "train" / "configs" / "grpo.yaml")
     try:
-        opd_cfg = yaml.safe_load(opd_cfg_text) or {}
+        rl_cfg = yaml.safe_load(rl_cfg_text) or {}
     except yaml.YAMLError:
-        opd_cfg = {}
-    if isinstance(opd_cfg, dict):
-        rollout = (opd_cfg.get("actor_rollout_ref") or {}).get("rollout") or {}
+        rl_cfg = {}
+    if isinstance(rl_cfg, dict):
+        rollout = (rl_cfg.get("actor_rollout_ref") or {}).get("rollout") or {}
         for key in (
             "name",
             "mode",
             "n",
             "temperature",
+            "top_p",
             "tensor_model_parallel_size",
             "enable_expert_parallel",
         ):
@@ -1298,7 +1775,7 @@ def build_actual_inference_snapshot(root: pathlib.Path | None = None) -> dict:
                     {
                         "setting": f"rollout.{key}",
                         "value": str(rollout[key]),
-                        "Original config": opd_cfg_text,
+                        "Original config": rl_cfg_text,
                     }
                 )
         agent_cfg = rollout.get("agent") or {}
@@ -1307,7 +1784,7 @@ def build_actual_inference_snapshot(root: pathlib.Path | None = None) -> dict:
                 {
                     "setting": "rollout.agent.max_turns",
                     "value": str(agent_cfg["max_turns"]),
-                    "Original config": opd_cfg_text,
+                    "Original config": rl_cfg_text,
                 }
             )
         if "loop" in agent_cfg:
@@ -1315,16 +1792,29 @@ def build_actual_inference_snapshot(root: pathlib.Path | None = None) -> dict:
                 {
                     "setting": "rollout.agent.loop",
                     "value": str(agent_cfg["loop"]),
-                    "Original config": opd_cfg_text,
+                    "Original config": rl_cfg_text,
                 }
             )
-        adv = (opd_cfg.get("algorithm") or {}).get("adv_estimator")
+        trainer_cfg = rl_cfg.get("trainer") or {}
+        v1_cfg = trainer_cfg.get("v1") or {}
+        sampler_cfg = v1_cfg.get("sampler") or {}
+        extra_rollout = {
+            "actor.use_rollout_log_probs": (rl_cfg.get("actor_rollout_ref") or {}).get("actor", {}).get("use_rollout_log_probs"),
+            "trainer.v1.trainer_mode": v1_cfg.get("trainer_mode"),
+            "trainer.v1.sampler.max_off_policy_threshold": sampler_cfg.get("max_off_policy_threshold"),
+            "trainer.v1.sampler.max_off_policy_strategy": sampler_cfg.get("max_off_policy_strategy"),
+            "algorithm.filter_groups.enable": ((rl_cfg.get("algorithm") or {}).get("filter_groups") or {}).get("enable"),
+        }
+        for key, val in extra_rollout.items():
+            if val is not None:
+                rollout_rows.append({"setting": key, "value": str(val), "Original config": rl_cfg_text})
+        adv = (rl_cfg.get("algorithm") or {}).get("adv_estimator")
         if adv:
             rollout_rows.append(
                 {
                     "setting": "algorithm.adv_estimator",
                     "value": str(adv),
-                    "Original config": opd_cfg_text,
+                    "Original config": rl_cfg_text,
                 }
             )
     rollout = _table(
@@ -1498,8 +1988,8 @@ def build_actual_harness_snapshot(root: pathlib.Path | None = None) -> dict:
             "label_zh": "已注册 harness",
             "value": str(len(registry_rows)),
             "unit": "",
-            "sub_en": "white-box and black-box harnesses",
-            "sub_zh": "白盒与黑盒 harness",
+            "sub_en": "group-bound mixed white-box harnesses: mimocode-agent | codex-agent | cc-agent",
+            "sub_zh": "组绑定混合白盒 harness：mimocode-agent | codex-agent | cc-agent",
             "status": "ok" if registry_rows else "warn",
         },
         {

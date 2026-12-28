@@ -25,8 +25,9 @@ eval -> safety -> ops）逐段记录五件事：项目难点与麻烦点、针�
 - **难度分布才是真正缺口。** pass@k 在简单任务上饱和；没有难度分层的池子
   只会训出一个「只会做简单题」的模型。多样性（模块族、风格）、准确性
   （验证过 vs 声称）、难度分布、任务覆盖度必须逐发布实测——不能假设。
-- **SFT 与 RL 要不同的切片。** SFT 要 plain spec-to-RTL 对加拒绝采样的教师轨迹；
-  RL 要带难度梯度的可验证任务池。一个池子两用会饿死其中一个。
+- **SFT 与 RL 要不同的难度切片。** Pass@8 路由（通过率 `0.25-0.75` 为中）下，SFT 要难题上的
+  云端教师轨迹（所有教师都解不出的题丢弃）；RL 要学生能部分做对的中等题。把易题塞进 RL 或把
+  全错的难题塞进 SFT 都会饿死对应阶段。
 
 ### 关键设计判断
 
@@ -46,7 +47,7 @@ eval -> safety -> ops）逐段记录五件事：项目难点与麻烦点、针�
 - **模块范围与经验难度是两个独立字段**：`module_scope` 来自 RTL 模块声明；
   `difficulty` 由模型 pass 率或 reward 分布反推（`task_difficulty.py`），绝不来自
   结构或时序标签。`task_split.py` 固化一份任务级 train/val/test 清单，由 SFT、
-  OPD 与 RL 共同复用（`docs/data-splits.zh.md`）。
+  RL 与可选 RL 后 MOPD 共同复用（`docs/data-splits.zh.md`）。
 - **数据价值是逐发布实测的四元组**：多样性（模块族与风格分布）、准确性
   （双仿真验证率）、难度分布（由 rollout 证据得到的经验桶）、任务覆盖度
   （任务类型 x 方向矩阵，来自任务分类学）。
@@ -90,8 +91,8 @@ eval -> safety -> ops）逐段记录五件事：项目难点与麻烦点、针�
 - **钉死的开放基座加消融开关**（`docs/model-selection.zh.md` 的
   MiMo-V2.6-Flash / Pro 策略）：名字、版本、许可证记录在案；thinking 模式
   与规模是一等消融轴。
-- **OPD 是带门的阶梯一级：**`on_policy_distillation.py` 只蒸馏
-  已验证轨迹；KL 数学有单元测试。
+- **MOPD 是 RL 后可选的合并手段（默认关闭）：**`on_policy_distillation.py` 用教师 logprobs
+  蒸馏学生 rollout，KL 数学有单元测试；默认训练只跑 `SFT -> RL`。
 - **工具输入走契约。** 所有进 EDA 工具的模型输出都过
   `tool_call_schema.py`（`ToolCall` / `ToolReturn` / `EpisodeTrace`）；
   模型永远不直接跟 shell 说话。
@@ -104,7 +105,7 @@ eval -> safety -> ops）逐段记录五件事：项目难点与麻烦点、针�
 ### 期望结果与验收条件
 
 - 每个模型在配置里带名字、版本、许可证、SHA-256。
-- OPD 只跑已验证轨迹；KL 与门控行为有单元测试
+- 可选 RL 后 MOPD 只跑已验证 prompt/轨迹；KL 与门控行为有单元测试
   （`tests/test_on_policy_distillation.py`）。
 - 换基座或开关时对可记录基线的 pass@k 不回归（`gate()` 契约）。
 
@@ -123,8 +124,8 @@ eval -> safety -> ops）逐段记录五件事：项目难点与麻烦点、针�
   循环很多次；只给最终分永远说不出是哪一步赚了或丢了任务。
 - **没有功能的 PPA 毫无意义。** 算错但更快的电路一文不值；PPA 奖励必须
   门在功能通过之后，否则策略会用正确性买 PPA。
-- **分阶段差异化数据。** SFT 取干净的已验证演示与拒绝采样教师轨迹；RLVR 取可验证、
-  带经验难度梯度的任务；同一份发布要供出不同的视图与共享划分。
+- **分阶段差异化数据。** SFT 取 Pass@8 难题上的云端教师轨迹（双仿真验证）；RLVR 取 Pass@8 中等题
+  的可验证任务；同一份划分供出不同难度桶与视图。
 
 ### 关键设计判断
 
@@ -135,8 +136,9 @@ eval -> safety -> ops）逐段记录五件事：项目难点与麻烦点、针�
 - **分歧是安全绊线：**双仿真结论不一致时保留平均功能分，但标记 `disagree`、阻断
   PPA 与 OPD KL 加成，并累加 `DISAGREE`（`rtlcodingagent/train/reward.py`）；
   分歧率作为奖励作弊警报被监控（目标 < 1%）。
-- **训练阶梯**：SFT（含拒绝采样轨迹视图）-> OPD -> RLVR（GRPO / DAPO 配置），
-  配预注册消融矩阵，固定数据、harness 与评测门（`docs/training-objectives.zh.md`）。
+- **训练阶梯**：难题云端教师 SFT（`Qwen/Qwen3.5-9B` 4-bit QLoRA）-> 学生中等题 RLVR（组绑定混合
+  harness 上的 GRPO / DAPO），外加可选的 RL 后 MOPD 模型合并（`MOPD_ENABLED=true`，默认关闭）；配预注册
+  消融矩阵，固定数据、harness 与评测门（`docs/training-objectives.zh.md`）。
 - **段级过程信用**：tool_feedback 与 engineer_corrections 段承载过程奖励
   的证据；只给结果分不足以教会多步调试回合。
 
@@ -230,8 +232,10 @@ Dockerfile / `Makefile.cocotb` / `pdk/`）、`rtlcodingagent/serve/`、`deploy/r
   context-pack 管检索，五个记忆存储均带工程师签收规则，MCP 网关提供分 scope
   服务与钉死 schema，skill-registry 包含 `phamcuong21478/rtl-skills`
   （Apache-2.0）的 RTL/EDA 工作流 Skill，tool-contract 管每个可调用项。
-- **多 harness 注册表**：`harness_registry.py` 在多个 Agent 循环下跑同一
-  契约；`pass_at_k_runner.py` 把 harness 当可测组件对待。
+- **组绑定混合 harness 适配器**：`harness_registry.py` 运行 mimoagent（`mimo-oss` 分支）的三个白盒
+  循环（`mimocode-agent`、`codex-agent`、`cc-agent`），收敛到统一的模型适配、`EpisodeTrace` 与 reward
+  阶梯；每个 GRPO 组绑定一个 harness 保证组内 advantage 同口径可比，同时让 batch 覆盖多种工具面；
+  `pass_at_k_runner.py` 沿用同一回合契约评测。
 - **平台集成是接线工作。** IC Agent 产品坐在普通工程系统之上：
 
 | 平台 | 接线位置 |

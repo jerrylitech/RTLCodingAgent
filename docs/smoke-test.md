@@ -39,9 +39,10 @@ data stage runs 100 real open-source RTL samples), and
   reliability gate, the rejection-sampled trajectory view and live reward
   checks.
 - Model tier opt-in: `SMOKE_WITH_MODEL=1 make smoke` runs one rollout of
-  Qwen2.5-Coder-7B-Instruct 4bit through the real agent loop against an
+  Qwen/Qwen3.5-9B (4bit, `Qwen/Qwen3.5-9B` in `data/smoke/smoke_profile.yaml`) through the episode loop against an
   OpenAI-compatible endpoint (`SMOKE_MODEL_BASE_URL`); tool calls then hit the
-  live sandbox (`make sandbox-up`). 15 min budget
+  live sandbox (`make sandbox-up` with Docker, or `make sandbox-local` using host `iverilog` /
+  `verilator` without Docker). 15 min budget
   (`data/smoke/smoke_profile.yaml`).
 - Smoke task: an 8-bit counter (`data/smoke/counter8/`). The task carries its
   top module (`extra_info.top`) and the reward ladder forwards it to the
@@ -108,8 +109,8 @@ data stage runs 100 real open-source RTL samples), and
   train set rows and the RL train pool rows rendered inline. The MODEL tab
   shows YAML training configs plus local OPSD and Model Studio run status, with
   the local OPSD report and training config files rendered inline. The TRAINING
-  tab shows the local OPSD smoke report (`artifacts/opd/local/opsd_report.json`). The INFERENCE tab shows serving script defaults, OPD
-  rollout settings, launch scripts, the throughput benchmark and the smoke
+  tab shows the local OPSD smoke report (`artifacts/opd/local/opsd_report.json`). The INFERENCE tab shows serving script defaults, RL
+  rollout settings (for optional post-RL MOPD), launch scripts, the throughput benchmark and the smoke
   report inline. The HARNESS tab shows episode turns, the harness registry,
   tool schemas, episode trace JSON, smoke report and harness source inline. The
   EVAL tab shows baseline suites, the frozen internal benchmark, smoke report
@@ -129,13 +130,16 @@ data stage runs 100 real open-source RTL samples), and
   selector, permissions, status) and a role permission matrix; no account
   switch or logout actions live in PEOPLE. Action buttons copy rerun commands
   and show / hide final RTL and trace JSON.
-  The TEST tab renders unit tests as a table with stage, description, test and
-  result columns. Each test button is a single `Test` button that copies the
-  command and creates a task named `yyyymmdd-hhmm-test`; each result cell is a
-  `View` button that opens the matching lifecycle stage view. The initial smoke
-  task uses the same timestamp format. The CLI prints its `file://` link to the
-  terminal, clickable in modern terminals. The page is regenerated each run and
-  git-ignored.
+  The top-bar task switcher offers two fixed tasks: `example` renders the
+  reference-scale industrial budget snapshot (60,000 episodes from
+  `data/dataset-budget.yaml`), and `test` renders the latest local smoke run.
+  `test` has no `yyyymmdd-hhmm-` prefix and overwrites the previous `test` data on
+  every smoke run. The TEST tab renders unit tests as a table with stage,
+  description, test and result columns. Each test button is a single `Test`
+  button that copies the test command; each result cell is a `View` button that
+  opens the matching lifecycle stage view. The CLI prints the dashboard's
+  `file://` link to the terminal, clickable in modern terminals. The page is
+  regenerated each run and git-ignored.
 - `site/index.html` and `site/dashboard.html` are committed publishes of the same
   dashboard; `site/docs.html` preserves the previous project homepage as a
   standalone page. Refresh them with `make site-dashboard` after dashboard,
@@ -152,7 +156,7 @@ data stage runs 100 real open-source RTL samples), and
   local artifacts and repository configs: verified corpus and split counts,
   data profile charts, verified-corpus sample browser, mixing table, annotated
   and port-aligned tasks, YAML training configs, local OPSD report, serving
-  script defaults and OPD rollout config, smoke episode turns and harness
+  script defaults and OPD rollout config (post-RL MOPD), smoke episode turns and harness
   registry, baseline suites and frozen internal benchmark, safety probes and
   contamination policy, and ops traces, feedback, stage timings, telemetry
   services and alert rules. No tab uses a fixed-seed reference snapshot or a
@@ -201,5 +205,5 @@ data stage runs 100 real open-source RTL samples), and
 - One task (counter8) only. Coverage lives in the eval suites.
 - `make smoke-open100` exercises only the deterministic half of the data flow.
   `annotate`, `align_ports`, `verify_dual_sim_equivalence`, the
-  rejection-sampled trajectory view and the RL task pool need `TEACHER_BASE_URL`
-  and a live sandbox.
+  rejection-sampled trajectory view and the RL task pool need DashScope credentials
+  (`DASHSCOPE_COMPATIBLE_BASE_URL`, `DASHSCOPE_API_KEY`) and a live sandbox.

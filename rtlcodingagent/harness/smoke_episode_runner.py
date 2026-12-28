@@ -1,4 +1,4 @@
-"""Local smoke episode for the RTL agent: golden patch (default) or one 7B rollout.
+"""Local smoke episode for the RTL agent: golden patch (default) or one 9B rollout.
 
 Validates wiring and latency magnitude, not model quality (docs/smoke-test.md):
 
@@ -7,7 +7,7 @@ Validates wiring and latency magnitude, not model quality (docs/smoke-test.md):
   sandbox results, and the EpisodeTrace JSON is written and asserted.
   Pure CPU, no Docker, no downloads, CI-safe.
 - model tier (`SMOKE_WITH_MODEL=1 make smoke`): one rollout of
-  Qwen2.5-Coder-7B-Instruct 4bit through `run_episode` against an
+  Qwen/Qwen3.5-9B (4bit) through `run_episode` against an
   OpenAI-compatible endpoint (`SMOKE_MODEL_BASE_URL`); tool calls then hit the
   live sandbox (`make sandbox-up`, `SANDBOX_URL`). ~15 min budget.
 
@@ -131,7 +131,7 @@ def run_model_episode(task: dict, profile: dict) -> EpisodeTrace:
     client = OpenAI(base_url=base_url, api_key=os.environ.get("SMOKE_MODEL_API_KEY", "smoke"))
     return run_episode(
         client,
-        str(profile.get("model_id", "Qwen/Qwen2.5-Coder-7B-Instruct")),
+        str(profile.get("model_id", "Qwen/Qwen3.5-9B")),
         task,
         max_turns=int(profile.get("max_turns", 6)),
     )

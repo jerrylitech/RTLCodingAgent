@@ -1,0 +1,76 @@
+{
+  "id": "example",
+  "role": "example",
+  "module": "example_rr4",
+  "source": "example",
+  "license": "MIT",
+  "spec": "Top-level module: example_rr4\n\nDesign a 4-input round-robin arbiter with rotating priority.\n\nPorts:\n- clk: input, width 1\n- rst_n: input, width 1 (active-low asynchronous reset)\n- req: input, width 4 (bits [3:0], one bit per requester)\n- gnt: output reg, width 4 (one-hot combinational grant, 0 when req == 0)\n\nBehavior:\n1. An internal 2-bit priority pointer starts at 0 on reset (rst_n == 0).\n2. Combinational grant: starting at pointer index p, scan requesters (p, p+1, p+2, p+3) mod 4 and assert exactly the first requester bit that is set in req; assert 4'b0000 if req is 0.\n3. On each rising clock edge where gnt != 0 and rst_n == 1, advance the priority pointer to (granted_requester_index + 1) mod 4. Otherwise hold the pointer.\nWrite synthesizable Verilog-2005 to dut.v.",
+  "prompt": [
+    {
+      "role": "user",
+      "content": "Top-level module: example_rr4\n\nDesign a 4-input round-robin arbiter with rotating priority.\n\nPorts:\n- clk: input, width 1\n- rst_n: input, width 1 (active-low asynchronous reset)\n- req: input, width 4 (bits [3:0], one bit per requester)\n- gnt: output reg, width 4 (one-hot combinational grant, 0 when req == 0)\n\nBehavior:\n1. An internal 2-bit priority pointer starts at 0 on reset (rst_n == 0).\n2. Combinational grant: starting at pointer index p, scan requesters (p, p+1, p+2, p+3) mod 4 and assert exactly the first requester bit that is set in req; assert 4'b0000 if req is 0.\n3. On each rising clock edge where gnt != 0 and rst_n == 1, advance the priority pointer to (granted_requester_index + 1) mod 4. Otherwise hold the pointer.\nWrite synthesizable Verilog-2005 to dut.v."
+    }
+  ],
+  "reward_model": {
+    "ground_truth": "import cocotb\nfrom cocotb.clock import Clock\nfrom cocotb.triggers import RisingEdge, Timer\n\n\ndef expected_grant(req, ptr):\n    for off in range(4):\n        idx = (ptr + off) % 4\n        if (req >> idx) & 1:\n            return 1 << idx\n    return 0\n\n\n@cocotb.test()\nasync def test_round_robin(dut):\n    cocotb.start_soon(Clock(dut.clk, 10, unit=\"ns\").start())\n    dut.rst_n.value = 0\n    dut.req.value = 0\n    for _ in range(2):\n        await RisingEdge(dut.clk)\n    dut.rst_n.value = 1\n    await RisingEdge(dut.clk)\n\n    ptr = 0\n    # Exhaustive single-cycle grants across all request patterns and pointer states.\n    for cycle in range(64):\n        req = (cycle * 5 + 3) % 16\n        dut.req.value = req\n        await Timer(1, unit=\"ns\")\n        exp = expected_grant(req, ptr)\n        assert int(dut.gnt.value) == exp, (cycle, req, ptr, int(dut.gnt.value), exp)\n        await RisingEdge(dut.clk)\n        if exp:\n            ptr = ((exp.bit_length() - 1) + 1) % 4\n\n    # Zero requests must produce zero grant.\n    dut.req.value = 0\n    await Timer(1, unit=\"ns\")\n    assert int(dut.gnt.value) == 0\n",
+    "style": "rule"
+  },
+  "extra_info": {
+    "id": "example",
+    "instance_id": "example",
+    "top": "example_rr4",
+    "role": "example",
+    "ppa": {
+      "clock_ns": 10.0,
+      "liberty": "nangate45"
+    }
+  },
+  "port_meta": [
+    {
+      "name": "clk",
+      "direction": "input",
+      "width": "1"
+    },
+    {
+      "name": "rst_n",
+      "direction": "input",
+      "width": "1"
+    },
+    {
+      "name": "req",
+      "direction": "input",
+      "width": "[3:0]"
+    },
+    {
+      "name": "gnt",
+      "direction": "output",
+      "width": "[3:0]"
+    }
+  ],
+  "module_scope": "single-module",
+  "tb_kind": "cocotb",
+  "difficulty_routing": {
+    "main": {
+      "samples": 8,
+      "temperature": 0.8,
+      "top_p": 0.8
+    },
+    "medium_pass_rate": [
+      0.25,
+      0.75
+    ],
+    "route": {
+      "easy": "discard",
+      "medium": "rl",
+      "hard": "sft"
+    },
+    "local_test": {
+      "samples": 2,
+      "passes_to_difficulty": {
+        "2": "easy",
+        "1": "medium",
+        "0": "hard"
+      }
+    }
+  }
+}

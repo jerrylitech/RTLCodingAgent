@@ -31,8 +31,9 @@
   CVDP、internal-rtl）。该离线档不执行教师标注、端口对齐、带 TB 可靠性门
   的双仿真校验、拒绝采样轨迹视图与实时奖励检查。
 - 模型档可选：`SMOKE_WITH_MODEL=1 make smoke` 对 OpenAI 兼容 endpoint
-  （`SMOKE_MODEL_BASE_URL`）跑一次 Qwen2.5-Coder-7B-Instruct 4bit 的
-  rollout，走真实 agent loop；工具调用打到活沙盒（`make sandbox-up`）。
+  （`SMOKE_MODEL_BASE_URL`）跑一次 Qwen/Qwen3.5-9B（4bit，`data/smoke/smoke_profile.yaml`）的
+  rollout，走真实 agent loop；工具调用打到活沙盒（Docker 用 `make sandbox-up`，或免 Docker 用
+  `make sandbox-local` 直接调本机 `iverilog` / `verilator`）。
   预算 15 分钟（`data/smoke/smoke_profile.yaml`）。
 - smoke 任务：8-bit 计数器（`data/smoke/counter8/`）。任务自带 top 模块
   （`extra_info.top`），奖励阶梯原样转发给沙盒；cocotb 2.0 测试台就是任务的
@@ -87,7 +88,7 @@
   MODEL 标签展示 YAML 训练配置与本地 OPSD / 百炼运行状态，并内联展示本地 OPSD
   报告与训练配置文件。TRAINING 标签展示本地 OPSD smoke 报告
   （`artifacts/opd/local/opsd_report.json`）。INFERENCE 标签展示
-  推理脚本默认值与 OPD rollout 配置，并内联展示启动脚本、吞吐基准与 smoke
+  推理脚本默认值与 OPD rollout 配置（可选 RL 后 MOPD），并内联展示启动脚本、吞吐基准与 smoke
   报告。HARNESS 标签展示 episode 轮次、注册的 harness、工具 schema，并内联展示
   episode trace JSON、smoke 报告与 harness 源码。EVAL 标签展示基线套件、冻结内部
   基准，并内联展示 smoke 报告与评测产物。SAFETY 标签展示探针值、污染策略，并内联
@@ -101,11 +102,13 @@
   也不嵌入 `site/docs.html`。
   PEOPLE 标签（仅管理员）管理人员身份权限，包含用户表（角色选择、权限、状态）
   与角色权限矩阵，不包含切换账号或退出登录操作。操作按键可复制重跑命令、展开 /
-  收起最终 RTL 与 trace JSON。TEST 标签把单元测试排成表格，表头为阶段、说明、
-  测试与结果。测试列只有一个 `Test` 按键，复制命令并创建名为
-  `yyyymmdd-hhmm-test` 的任务；结果列是 `View` 按键，跳转到对应生命周期阶段视图。
-  初始 smoke 任务使用同样的时间戳格式。CLI 把它的 `file://` 链接打印到终端，
-  现代终端可直接点击打开。每次运行重新生成，已 git 忽略。
+  收起最终 RTL 与 trace JSON。顶部任务切换器固定提供两个任务：`example` 渲染
+  基于 `data/dataset-budget.yaml` 的参考规模工业体量快照（60,000 episodes），
+  `test` 渲染最近一次本地 smoke 实测结果；`test` 不使用 `yyyymmdd-hhmm-` 前缀，
+  每次运行 smoke 都在固定名称 `test` 下覆盖旧数据。TEST 标签把单元测试排成表格，
+  表头为阶段、说明、测试与结果。测试列只有一个 `Test` 按键，复制测试命令；
+  结果列是 `View` 按键，跳转到对应生命周期阶段视图。CLI 把 dashboard 的
+  `file://` 链接打印到终端，现代终端可直接点击打开。每次运行重新生成，已 git 忽略。
 - `site/index.html` 与 `site/dashboard.html` 是同一 dashboard 的已提交发布页；
   `site/docs.html` 保留原项目主页作为独立页面。dashboard、遥测、数据或训练产物
   变更后运行 `make site-dashboard` 刷新。
@@ -117,7 +120,7 @@
 - 页面旁边同时写出 `artifacts/smoke/scale-telemetry.json`，保存本轮本地 dashboard
   遥测（`meta.kind = "actual_local_run"`）。每个标签都读取本地产物与仓库配置：
   验证语料与切分计数、数据分布图、验证语料样本浏览器、配比表、标注与端口对齐任务、
-  YAML 训练配置、本地 OPSD 报告、推理脚本默认值与 OPD rollout 配置、smoke episode
+  YAML 训练配置、本地 OPSD 报告、推理脚本默认值与 OPD rollout 配置（可选 RL 后 MOPD）、smoke episode
   轮次与 harness 注册表、基线套件与冻结内部基准、安全探针与污染策略，以及 OPS 的
   轨迹、反馈、阶段耗时、遥测服务与告警规则。任何标签都不使用固定种子参考快照或
   模拟数据提示。
@@ -163,4 +166,4 @@
 - 只有一个任务（counter8）。覆盖面在评测套件里。
 - `make smoke-open100` 只跑数据流中不依赖外部服务的确定性半段；
   `annotate`、`align_ports`、`verify_dual_sim_equivalence`、拒绝采样轨迹视图
-  与 RL 任务池需要 `TEACHER_BASE_URL` 与活沙盒。
+  与 RL 任务池需要百炼凭证（`DASHSCOPE_COMPATIBLE_BASE_URL`、`DASHSCOPE_API_KEY`）与活沙盒。

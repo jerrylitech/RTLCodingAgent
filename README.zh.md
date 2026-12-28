@@ -11,13 +11,18 @@ RTL Coding Agent 把开放 RTL 语料变成经过验证的代码模型。生命�
 
 数据 -> 模型 -> 训练 -> 推理 -> Harness -> 评测 -> 安全 -> 运维
 
+默认课程与模型栈：
+- 学生 `Qwen/Qwen3.5-9B` 按 Pass@8 做难度分级（每题 8 次采样，`temperature=0.8`、`top_p=0.8`）：中等题（通过率 `0.25-0.75`，即 8 次对 2-6 次）进 RL，难题（`<0.25`，对 0-1 次）用百炼云端教师（`qwen4-max`，备选 `qwen3.7-plus`，读 `DASHSCOPE_API_KEY`）生成教师轨迹做 SFT，易题（`>0.75`）直接舍弃；所有教师都解不出的题丢弃。本地 test 保持 Pass@2（`make grade-difficulty-local`：2 易、1 中、0 难）。难度只认学生 rollout（`artifacts/difficulty/task_grades.json`）；历史 Pass@2 数字（`trajectory_stats.json` 中的 `22/26`）是教师模型的测算结果，绝不算学生难度。在起学生服务并跑分级之前，`Student Pass@k` 显示 `0 / 16`，中等题 RL 池与难题教师 SFT 池均为 0 行。百炼 key 填在仓库根目录 `.env` 的 `DASHSCOPE_API_KEY=`（`make` 与直接 `python -m` 都会读取）。
+- 独立示例任务 `data/examples/example/task.json`（`id: "example"`、模块 `example_rr4`，附黄金 RTL 与 cocotb TB）不进 train/val/test 划分，用 `python -m rtlcodingagent.data.grade_difficulty --example` 单独验证。
+- 默认训练为单模型 `SFT -> RL`（`make train-pipeline` = `train-sft` -> `sft-merge` -> `train-grpo`），采用组绑定的混合白盒 harness（`mimocode-agent` | `codex-agent` | `cc-agent`）：同一 batch 混合多种 harness，每个 GRPO 组只绑定一个 harness。GRPO 采用 MiMo verl 异步部分 rollout，staleness 上界 4（`trainer.v1` `colocate_async`）。OPD 仅作为 RL 之后的可选 MOPD 模型合并手段（`MOPD_ENABLED=true make train-mopd`），默认关闭。
+
 | 阶段 | 模块 | 技术栈 |
 |---|---|---|
 | 数据 | `rtlcodingagent/data/` | HF datasets, git, DuckDB + Parquet, MinHash, slang/verible, 双仿真验证；Ray Data 分布式漏斗 |
-| 模型 | `docs/model-selection.zh.md` | MiMo-V2.6-Flash（迭代线）/ MiMo-V2.6-Pro（生产线），MIT 开源权重 |
-| 训练 | `rtlcodingagent/train/` | XiaomiMiMo/verl（Ray + FSDP 多节点，Pro 线 Megatron TP/PP/EP）, SFT 训练集, 拒绝采样, 在线蒸馏（OPD）, GRPO / DAPO, 递进稠密 reward（语法 -> 功能 -> PPA） |
+| 模型 | `docs/model-selection.zh.md` | 默认学生 `Qwen/Qwen3.5-9B`（原生思考）+ 4-bit QLoRA SFT；可选 MiMo-V2.6-Flash / Pro 扩展线（MIT） |
+| 训练 | `rtlcodingagent/train/` | 难题云端教师 SFT（阿里云百炼 Qwen4 等）+ 中等题 GRPO / DAPO RL + RL 后可选 MOPD 模型合并（默认关闭），递进稠密 reward（语法 -> 功能 -> PPA） |
 | 推理 | `rtlcodingagent/serve/` | vLLM OpenAI-compatible 服务（TP / PP / DP + 专家并行，mp 或 ray executor），rollout / 评测 / 消费者共用 |
-| Harness | `rtlcodingagent/harness/`, `rtlcodingagent/sandbox/` | 多 harness 注册表（我们的 loop、mimoagent、pi、mini-swe-agent），同一种 EpisodeTrace，Docker EDA 沙盒 (Icarus + Verilator + cocotb + Yosys + OpenSTA) |
+| Harness | `rtlcodingagent/harness/`, `rtlcodingagent/sandbox/` | 组绑定混合 harness：mimoagent（`mimo-oss` 分支）的 `mimocode-agent` \| `codex-agent` \| `cc-agent`，同一种 EpisodeTrace；Docker EDA 沙盒或免 Docker 本地 `make sandbox-local`（Icarus + Verilator + cocotb + Yosys + OpenSTA） |
 | 评测 | `rtlcodingagent/eval/` | VerilogEval, RTLLM, CVDP（开源 split），pass@k reporter 带失败归因 |
 | 安全 | `docs/safety-playbook.zh.md` | 发布前红蓝对抗门：reward hacking、验证器漏洞、硬件木马、污染检查；分层门，每个攻击都变成回归测试 |
 | 运维 | `rtlcodingagent/telemetry/`, `rtlcodingagent/dashboard/` | OpenTelemetry, Prometheus, Grafana, trace store, 带标注 / 反馈 / 测试标签的八阶段 smoke dashboard, 本地反馈采集器, 数据/评测看板, 发布门 |
@@ -31,14 +36,17 @@ make sandbox-build     # 构建 EDA 沙盒镜像
 SANDBOX_REPLICAS=4 make sandbox-up   # 验证副本池
 make telemetry-up      # collector + prometheus + pushgateway + grafana
 make serve             # vLLM 端点 :8000（TENSOR_PARALLEL_SIZE / ENABLE_EXPERT_PARALLEL）
-make data              # 单机漏斗：ingest -> ... -> split -> 蒸馏视图
+make data              # 漏斗 -> split -> Pass@8 分级 -> 难题教师 SFT 数据 -> 中等题 RL 池
 make cluster-up        # KubeRay 集群（或在每台 VM 上跑 deploy/ray/node.sh）
 make data-ray          # Ray Data 分布式漏斗
-make train-sft         # verl SFT 用 SFT 训练集（plain + 拒绝采样轨迹）；多节点用 make ray-sft
-make serve-teacher     # OPD 教师端点 :8001
-make opd-audit         # 师生 KL 差距审计：判断 OPD 是否值得投入算力
-make train-opd         # 在线蒸馏：稠密教师 KL + 递进结果 reward
-make train-grpo        # verl GRPO 可验证奖励（2 节点）；train-grpo-pro：Megatron 8 节点
+make teacher-sft-plan  # 离线检查云端难题教师计划（真正运行需在 .env 配 DASHSCOPE_API_KEY）
+make train-sft         # ms-swift 4-bit QLoRA SFT（Qwen/Qwen3.5-9B）-> artifacts/ckpt/sft-qlora
+make sft-merge         # LoRA 合并为 bf16 -> artifacts/ckpt/sft（RL 输入模型）
+make sandbox-local     # 本机原生沙盒 127.0.0.1:8080（用 ~/homebrew/bin 的 EDA 工具 + .venv cocotb，免 Docker）
+make grade-difficulty  # 对 STUDENT_BASE_URL 的学生做 Pass@8 分级（本地 Pass@2：make grade-difficulty-local）
+make train-grpo        # 中等题 verl GRPO（组绑定混合 harness，staleness=4 异步）；train-grpo-pro：Megatron 8 节点
+make train-pipeline    # 默认主流程：train-sft -> sft-merge -> train-grpo
+make train-mopd        # RL 后可选 MOPD：不带 MOPD_ENABLED=true 时直接跳过
 make eval              # pass@k 套件 + reporter + 回归门
 make dashboard         # Streamlit 看板：数据漏斗、评测榜、坏例
 make smoke             # CPU smoke episode + 带标注 / 反馈标签的八阶段 dashboard（golden 档）
@@ -68,9 +76,9 @@ FEEDBACK 标签提交到本地反馈采集器
   人与AI分工、期望结果与验收条件
 - `docs/architecture.zh.md` - 组件、rollout/验证/训练解耦、同步 vs 异步
 - `docs/distributed.zh.md` - Ray 集群拓扑、并行轴、容量数学、故障模式
-- `docs/tutorial.zh.md` - 完整演练：clone -> 沙盒 -> 数据 -> SFT/OPD/RL -> 评测 -> 运维
+- `docs/tutorial.zh.md` - 完整演练：clone -> 沙盒 -> 数据 -> SFT/RL（可选 MOPD）-> 评测 -> 运维
 - `docs/model-selection.zh.md` - 双线基模、教师分级、蒸馏合法性、Pro/Flash 关系
-- `docs/training-objectives.zh.md` - SFT / OPD / RLVR 阶梯、KL 形式化、多 harness RLVR、MiMo 组件栈、消融
+- `docs/training-objectives.zh.md` - SFT / RLVR 默认阶梯、可选 RL 后 MOPD、KL 形式化、组绑定混合 harness RLVR、staleness=4 异步 GRPO、MiMo/CodeMidas 可借鉴点、消融
 - `docs/reward-design.zh.md` - 递进稠密 reward 阶梯、反 hacking、标定
 - `docs/data-spec.zh.md` - 样本 schema、端口元数据、PPA 约束、split、SFT 蒸馏视图
 - `docs/data-splits.zh.md` - 任务划分清单、难度与模块字段、数据集复用规则
@@ -83,7 +91,7 @@ FEEDBACK 标签提交到本地反馈采集器
 - `docs/context-ontology.zh.md` - 本体、Context pack、Skill 注册表、Tool 契约
 - `docs/eval-signoff.zh.md` - coverage instrumentation 与开源流程 signoff 代理门
 - `docs/trajectory-schema.zh.md` - 含工程师修正的六段轨迹
-- `docs/smoke-test.zh.md` - 本地 smoke episode：计数器种子任务、golden vs 7B rollout 两档、验收条件
+- `docs/smoke-test.zh.md` - 本地 smoke episode：计数器种子任务、golden vs 9B rollout 两档、验收条件
 
 每篇文档均有英文版（同名去掉 `.zh`）。
 
@@ -95,9 +103,11 @@ FEEDBACK 标签提交到本地反馈采集器
   `docs/distributed.zh.md`）。
 - Xiaomi LLM-Core Team. "MiMo-V2-Flash Technical Report." arXiv:2601.02780 (2026)。
   引用于 MOPD（多教师 on-policy 蒸馏）目标（`docs/training-objectives.zh.md`）。
-- [XiaomiMiMo/mimoagent](https://github.com/XiaomiMiMo/mimoagent)。引用于多 harness rollout
-  设计：白盒 loop 与黑盒编码 CLI 组合在同一套任务/环境契约上
+- [XiaomiMiMo/mimoagent](https://github.com/XiaomiMiMo/mimoagent)（`mimo-oss` 分支）。引用于白盒
+  `MimocodeAgent`、`CodexAgent`、`CCAgent` rollout 循环，作为三个组绑定 RL harness
   （`rtlcodingagent/harness/harness_registry.py`）。
+- CodeMidas（[arXiv:2609.22068](https://arxiv.org/abs/2609.22068)）。参考其隐藏验证器任务构造、干净容器
+  参考解全过/初始代码全败校验与混合通过/失败题过滤（`docs/training-objectives.zh.md`）。
 - [XiaomiMiMo/MiMo-V2.6-RL-oss](https://huggingface.co/datasets/XiaomiMiMo/MiMo-V2.6-RL-oss)
   （Apache-2.0）。引用于 RL 行契约（`agent_name`、`reward_model`、`instance_json`）、
   逐实例 Docker 环境与规则式验证器（`docs/data-spec.zh.md`）；数据集本身没有 RTL 任务。
@@ -114,8 +124,9 @@ FEEDBACK 标签提交到本地反馈采集器
 - `consumers/mimo-code-demo/` — [MiMo Code](https://github.com/XiaomiMiMo/MiMo-Code)：Custom Provider 配置
 - `consumers/deepseek-harness-demo/` — [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（MIT）：`cordis.patch.yml` 中的自定义 OpenAI-compatible provider
 
-Pi 同时是多 harness RL 中若干可选黑盒 harness 之一
-（`rtlcodingagent/harness/harness_registry.py`）；没有组件依赖单一消费者。
+以上五个（含 Pi）都只是所服务模型 endpoint 的下游客户端，不是训练 harness；RL 训练使用
+`rtlcodingagent/harness/harness_registry.py` 中的三个 mimoagent 白盒循环（`mimocode-agent`、
+`codex-agent`、`cc-agent`）。
 
 ## 许可证
 

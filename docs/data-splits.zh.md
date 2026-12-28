@@ -1,7 +1,7 @@
 
 # 数据划分
 
-本文定义划分粒度、任务描述字段、内部 benchmark 层，以及 SFT、OPD、RL 与评测之间
+本文定义划分粒度、任务描述字段、内部 benchmark 层，以及 SFT、RL、可选 RL 后 MOPD 与评测之间
 哪些数据可以复用、哪些不能。
 
 ## 整体架构
@@ -16,7 +16,7 @@ flowchart TB
         split --> val["val 2.5%"]
         split --> test["test 2.5%"]
         train --> sft["SFT 训练集"]
-        train --> rl["RL / OPD prompt"]
+        train --> rl["RL（中等题）/ 可选 MOPD prompt"]
         val --> select["checkpoint 选择"]
         test --> iid["IID 回归报告"]
     end
@@ -42,7 +42,7 @@ flowchart TB
 
 | 划分 | 比例 | 用途 |
 |---|---|---|
-| train | 95% | SFT 更新、RL rollout、OPD prompt |
+| train | 95% | SFT（难题教师轨迹）、RL rollout（中等题）、可选 RL 后 MOPD prompt |
 | val | 2.5% | checkpoint 选择与早停 |
 | test | 2.5% | 最终 IID 回归与内部对照；不参与调参 |
 
@@ -83,12 +83,24 @@ flowchart TB
 
 `rtlcodingagent/data/task_difficulty.py` 使用以下规则：
 
-1. 有 `pass_rate` 时：`0` -> `hard`；`>= 0.5` -> `easy`；其余 -> `medium`。
-2. 否则有 `mean_reward` 时：`0` -> `hard`；`>= 0.75` -> `easy`；其余 -> `medium`。
-3. 没有 rollout 或评测证据时记为 `unrated`。
+课程路由（`classify_sample_difficulty(passes, samples)` 与 `difficulty_route`）：
 
-难度绝不按 cell 规模、模块数量或 timing 等结构标签赋值。看板样本浏览器保存 `pass_rate` 与
-`mean_reward`，并用同一 helper 推导展示的难度标签。
+1. `rate = passes / samples`：`rate < 0.25` -> `hard`（`route: "sft"`），`rate > 0.75` ->
+   `easy`（`route: "discard"`），其余 -> `medium`（`route: "rl"`）；`passes <= 0` 记为 `hard`。
+   Pass@8（`samples=8`、`temperature=0.8`、`top_p=0.8`）即：8 次对 0-1 次难、对 2-6 次中、对 7-8 次易。
+2. 本地测试模式（`classify_local_test_difficulty(passes, samples=2)`，`make grade-difficulty-local`）：
+   对 2 次为 `easy`（不进 RL），对 1 次为 `medium`（进 RL），对 0 次为 `hard`（进教师 SFT）。
+3. 没有 rollout 或分级证据时，`verified.jsonl` 与 manifest 中保持 `unrated`；`grade_difficulty`
+   把经验分级写到 `artifacts/difficulty/task_grades.json`，`build_rl_task_pool.py` 优先读它，
+   它是 `build_rl_task_pool.py` 与 `teacher_sft.py` 唯一读取的难度来源（另可回退显式
+   `student_difficulty`）。`trajectory_stats.json` 记录的是教师模型 Pass@2 rollout 统计，绝不作为学生
+   难度的回退；未分级任务保持 `unrated`，既不进入 `RL_MEDIUM_ONLY=1` 中等题池，也不进入难题教师 SFT。
+
+`classify_difficulty`（`pass_rate` 0.5 / 0.75 阈值或 `mean_reward` 0.75）仅作为评测分数分布的汇总
+辅助函数，不作课程路由。难度绝不按 cell 规模、模块数量或 timing 等结构标签赋值。
+
+独立示例任务 `data/examples/example/task.json`（`id: "example"`、`role: "example"`）设计上不进
+任务划分 manifest，没有 manifest `split`，不计入 train/val/test 数量，也不计入 `summarize` 路由统计。
 
 ## 内部 benchmark 层
 
@@ -99,7 +111,7 @@ flowchart TB
   `data/benchmarks/internal/tb/`；`artifacts/benchmarks/internal/manifest.json` 由这些
   任务生成。
 - **隔离规则**：benchmark 任务 ID 与 `split_group` 绝不出现在 `artifacts/verified.jsonl`
-  或 `artifacts/splits/manifest.json`，也绝不进入 SFT、OPD 或 RL。
+  或 `artifacts/splits/manifest.json`，也绝不进入 SFT、RL 或 MOPD。
 - **组成原则**：任务覆盖 `capability_slice`、`module_scope`、`difficulty`、来源与检查项
   （syntax、function、PPA）；每条任务在适用时携带 golden RTL、testbench 与 PPA 目标。
   v1 seed 包含 6 条手写 RTL 任务（5 条 single-module、1 条 multi-module）；其 golden RTL
@@ -195,46 +207,52 @@ flowchart LR
 
 | 数据集 | 来源 | train | val | test | 职责 |
 |---|---|---|---|---|---|
-| SFT | 已验证池 + 教师视图 | plain train + 拒绝采样轨迹训练集 | plain val | plain test | 监督模仿 |
-| OPD | RL prompt 池 | `artifacts/rl/train.parquet` | `artifacts/rl/val.parquet` | 只读报告 | 在线蒸馏 |
-| RL | 带 TB + PPA 的已验证池 | `artifacts/rl/train.parquet` | `artifacts/rl/val.parquet` | `artifacts/rl/test.parquet` | 可验证奖励优化 |
+| SFT | Pass@8 难题 train + 云端教师（默认）；本地 Pass@2 plain 视图（回退/本地模式） | `artifacts/sft/teacher_hard/train.jsonl` -> `train_set.jsonl` | 仅评测 | 仅报告 | 模仿验证通过的思维与 RTL |
+| RL | 中等题 train（`route: "rl"`），组绑定 `mimocode-agent` / `codex-agent` / `cc-agent` | `artifacts/rl/train.parquet` | `artifacts/rl/val.parquet`（有学生中等题前为 0 行） | `artifacts/rl/test.parquet`（只读评测） | 可验证奖励优化 |
+| MOPD（可选，默认关） | RL 之后的学生 rollout（RL / 专家 prompt） | 复用 RL 后 prompt | `artifacts/rl/val.parquet` | 只读报告 | 经在线蒸馏做模型合并 |
 | 内部 benchmark | 策划的 `eval_only` 注册表 | 无 | 无 | 无 | 验收门与切片汇报 |
 | 外部 benchmark | VerilogEval、RTLLM、CVDP | 无 | 无 | 无 | 外部横向比较，新克隆 |
 
 SFT 视图：
 
+- `artifacts/sft/teacher_hard/train.jsonl`（默认 SFT 来源）：只针对 Pass@8 难题 train 任务生成的
+  云端教师轨迹（`rtlcodingagent/data/teacher_sft.py`），含 `reasoning_content` 与最终 RTL；所有教师
+  都解不出的题丢弃。
 - `artifacts/sft/train.jsonl`、`val.jsonl`、`test.jsonl`：plain spec -> RTL messages。
-- `artifacts/sft/trajectories/train.jsonl`：拒绝采样教师轨迹，只用 train 构建。每个任务采样
-  G 次（`SFT_SAMPLE_G`，默认 2），仅当最终 RTL 在 Icarus 与 Verilator 下都通过该任务 TB
-  才保留。同一 `messages` 格式同时容纳直接作答（CoT）与工具调用轮次（TIR）；逐任务通过
-  次数、采样次数与推导难度写入 `artifacts/sft/trajectory_stats.json`。
-- `artifacts/sft/train_set.jsonl`：由 plain train 与轨迹视图拼成的 SFT 训练集，作为唯一 SFT
-  训练输入。
+- `artifacts/sft/trajectories/train.jsonl`：只用 train 构建的本地拒绝采样轨迹视图
+  （`build_sft_views.py`），采样参数见 `sampling_settings`（Pass@8 或本地 Pass@2），仅保留双仿真
+  通过者；计数与难度写入 `artifacts/sft/trajectory_stats.json`。
+- `artifacts/sft/train_set.jsonl`：唯一 SFT 训练输入，由 `SFT_DATA_MODE` 决定（默认 `teacher-hard`；
+  `local-pass2` 把 plain train 与本地轨迹视图拼在一起）。
 
-RL 任务行在 `extra_info.instance_json.split` 中携带同一划分，并包含 `module_scope` 与
-`difficulty`。`rtlcodingagent/data/build_rl_task_pool.py` 从共享划分中抽样至多
-`RL_POOL_SIZE` 个任务，因此 SFT 与 RL 在相同的规范 val/test 任务 ID 上汇报。
+RL 任务行在 `extra_info.instance_json` 中携带 `split`、`module_scope`、`difficulty` 与 `route`，
+顶层 `agent_name` 在 `mimocode-agent`、`codex-agent`、`cc-agent` 间轮转（一个 GRPO 组内的所有 rollout
+共享同一 harness）。默认 `RL_MEDIUM_ONLY=1` 只保留学生分级 `difficulty == "medium"` 的任务（本地
+Pass@2 下 1 次通过为 medium，故本地 2/2 易题与 0/2 难题都不进 RL train）。`unrated` 或教师统计标签
+都不进入：在起学生 endpoint 跑 `make grade-difficulty`（Pass@`DIFFICULTY_SAMPLES`，仓库 `.env` 当前为 3）或 `make grade-difficulty-local`
+（Pass@2）之前，当前中等题 RL parquet 为 0 行。规范 `val`/`test` ID 绝不进入 RL 训练行。
 
 ## 复用矩阵
 
-| 数据类型 | SFT | OPD | RL | Benchmark | 规则 |
+| 数据类型 | SFT | MOPD（可选） | RL | Benchmark | 规则 |
 |---|---|---|---|---|---|
 | 已验证 train 任务 | 复用 | 通过 RL prompt 复用 | 复用 | 不可 | manifest 划分必须是 `train` |
-| 已验证 val 任务 | 复用 | 通过 RL prompt 复用 | 复用 | 不可 | 只读选择与监控 |
-| 已验证 test 任务 | 复用 | 仅报告 | 复用 | 不可 | 不参与超参与 checkpoint 选择 |
+| 已验证 val 任务 | 不训练（仅评测） | 开启 MOPD 时仅用 val prompt | val prompt（仅评测） | 不可 | 只读选择与监控 |
+| 已验证 test 任务 | 不可 | 仅报告 | 仅报告 | 不可 | 不训练，不参与超参与 checkpoint 选择 |
 | SFT train 视图 | - | 不可 | 不可 | 不可 | 只用 SFT train 生成 |
-| RL train prompt | 允许 prompt 重叠 | 必须复用 | 池来源 | 不可 | OPD 设计上消耗同一 prompt；SFT 重叠必须留在 train |
-| RL val/test | 不可 | 仅 val | 复用 | 不可 | 共享规范 ID，不泄漏进训练 |
+| RL train prompt（中等题） | 不复用（SFT 用难题教师轨迹） | 仅 RL 后开启 MOPD 时复用 | 池来源 | 不可 | MOPD 开启时在 RL 后消耗同一批 prompt |
+| RL val/test | 不可 | 仅 val / test 仅报告 | 仅评测 | 不可 | 共享规范 ID，绝不进训练更新 |
 | 内部 benchmark 任务 | 不可 | 不可 | 不可 | 来源池 | `eval_only`；ID 不重叠；绝不进入已验证池或划分 |
 | 外部 benchmark 套件 | 不可 | 不可 | 不可 | 来源池 | `eval_only`，绝不进入已验证池或任何划分 |
 
 允许的复用：
 
-- OPD 复用 RL train prompt 与 RL val prompt。OPD 没有独立标注语料，由教师 token logprobs
-  与沙盒结果 reward 提供监督。
-- SFT 与 RL 可以共享 train 任务 ID 与 spec。二者目标不同：SFT 模仿已验证文本，RL/OPD 在
-  沙盒 reward 上优化 rollout；重叠在 manifest 中显式记录并在 release notes 中说明。
-- SFT、RL、OPD 可以在相同规范 val/test ID 上评测，这些行不进入任何训练更新。
+- 可选的 RL 后 MOPD 在 RL 结束后才复用 medium RL train prompt（及各领域专家 prompt 池），没有
+  独立标注语料，由教师 token logprobs 与沙盒结果 reward 提供监督。
+- SFT 与 RL 来自同一规范 train 划分，但默认取不同难度桶：SFT 模仿 `hard` 题上的云端教师轨迹，
+  RL 在学生分级的 `medium` 题上以组绑定混合 harness 优化 rollout；桶标签与共享划分都在 manifest
+  与统计文件中记录。
+- SFT、RL、可选 MOPD 可以在相同规范 val/test ID 上评测，这些行不进入任何训练更新。
 - 任意阶段的 checkpoint 都可以在全部内部与外部 benchmark 套件上评测，报告携带 benchmark
   版本与摘要。
 - `test` 作为 IID 回归切片与内部 benchmark 切片并列汇报，其结果不合并进训练池，也不替代
@@ -242,7 +260,7 @@ RL 任务行在 `extra_info.instance_json.split` 中携带同一划分，并包�
 
 不允许的复用：
 
-- 内部与外部 benchmark 任务绝不进入 `artifacts/verified.jsonl`、SFT 视图、RL 池或 OPD prompt。
+- 内部与外部 benchmark 任务绝不进入 `artifacts/verified.jsonl`、SFT 视图、RL 池或 MOPD prompt；`example` 示例资产同样不进入。
 - 内部 benchmark 的身份、切片标签或摘要绝不用于筛选训练数据、调超参或重跑 checkpoint 选择。
 - 划入 `val` 或 `test` 的任务绝不进入任何训练视图，包括轨迹采样及其拒绝过滤。
 - `test` 任务绝不用于早停、超参搜索或数据筛选。

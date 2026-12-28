@@ -12,9 +12,9 @@ out_dir: artifacts/smoke
 min_reward: 0.9
 max_turns: 6
 
-# Model tier: Qwen2.5-Coder-7B-Instruct 4bit served OpenAI-compatible
+# Model tier: Qwen/Qwen3.5-9B 4bit served OpenAI-compatible
 # (SMOKE_MODEL_BASE_URL); tool calls then hit the live sandbox (make sandbox-up).
-model_id: Qwen/Qwen2.5-Coder-7B-Instruct
+model_id: Qwen/Qwen3.5-9B
 quantization: 4bit
 model_base_url_env: SMOKE_MODEL_BASE_URL
 

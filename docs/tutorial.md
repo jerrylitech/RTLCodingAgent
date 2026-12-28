@@ -39,6 +39,14 @@ curl -s localhost:8080/healthz     # {"ok":true}
 
 Single-node smoke instead: `docker run -p 8080:8080 -p 9100:9100 rtlcodingagent/sim:0.1`.
 
+No Docker (native macOS / Linux EDA tools): `make sandbox-local` serves the same FastAPI sandbox on
+`127.0.0.1:8080` (override `LOCAL_SANDBOX_PORT`) with `PATH` prepended by `.venv/bin` (cocotb) and
+`LOCAL_EDA_BIN` (default `$(HOME)/homebrew/bin`, override to `/opt/homebrew/bin` on Apple Silicon
+Homebrew if tools live there; this machine keeps them in `~/homebrew/bin`). It uses host `iverilog`,
+`verilator`, `yosys`, `sta` directly; `SANDBOX_PROM_PORT` (default `9100`) moves the metrics port if
+busy and reward does not fail if Prometheus Pushgateway is offline. `curl -s localhost:8080/healthz`
+returns `{"ok":true}`.
+
 Check: `curl -s localhost:8080/compile -H 'content-type: application/json' -d
 '{"sources":{"dut.v":"module dut(input clk, output reg q); always @(posedge clk) q <= 1; endmodule"}}'`
 returns `"ok": true` with `parse_ok/elab_ok` fields. Export the pool for every later stage:
@@ -67,22 +75,23 @@ Smoke (single node, small slice):
 make data   # ingest -> normalize -> dedup -> annotate -> align -> verify -> split -> SFT views
 ```
 
-Teacher endpoints and keys live in repo-root `.env` (copy from `.env.example`; `make` targets
-load it automatically). `TEACHER_BASE_URL` is the OpenAI-compatible base URL, including `/v1`,
-for example `http://<teacher-host>:8000/v1`. For direct `python -m` calls without `make`,
-export the same variables in the shell. `make data-ray` submits a remote job; set
-`TEACHER_BASE_URL` on the Ray cluster or pass it through the job runtime environment.
-Teachers that enable thinking mode by default (DeepSeek) need
-`TEACHER_EXTRA_BODY='{"thinking":{"type":"disabled"}}'`; otherwise the reasoning tokens can
-consume the output budget and leave `content` empty. The CoT view re-enables thinking per request
-for its own teacher (`COT_TEACHER_MODEL`).
+Cloud teachers use Alibaba Cloud Model Studio (DashScope) and are configured in repo-root
+`.env` (copy from `.env.example`; `make` targets and direct `python -m` runs load it via
+`env_utils`): `DASHSCOPE_COMPATIBLE_BASE_URL` (OpenAI-compatible base URL including `/v1`),
+`DASHSCOPE_API_KEY`, and `HARD_TEACHER_MODELS` (`qwen4-max,qwen3.7-plus`). Annotation and SFT-view
+teachers use the first `HARD_TEACHER_MODELS` entry unless `TEACHER_MODEL` overrides it. Optional
+`TEACHER_EXTRA_BODY` (JSON) passes extra request fields, for example
+`TEACHER_EXTRA_BODY='{"enable_thinking":false}'` for non-thinking annotation calls. For direct
+shell runs you can also export these variables (shell exports win over `.env`). `make data-ray`
+submits a remote job; pass `DASHSCOPE_COMPATIBLE_BASE_URL` and `DASHSCOPE_API_KEY` through the
+Ray job runtime environment.
 
 Production (Ray cluster):
 
 ```bash
 make cluster-up                                  # or deploy/ray/node.sh on each VM
 export RAY_ADDRESS=http://<head>:8265
-export TEACHER_BASE_URL=http://<teacher-host>:8000/v1
+export DASHSCOPE_COMPATIBLE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 make data-ray                                    # ray job submit -m rtlcodingagent.data.ray_data_funnel
 ray job list --address "$RAY_ADDRESS"            # watch status
 ```
@@ -90,9 +99,17 @@ ray job list --address "$RAY_ADDRESS"            # watch status
 Tunables: `RAY_CONCURRENCY_NORMALIZE/DEDUP/ANNOTATE/VERIFY`, `RAY_DATA_IN`. The funnel writes
 the same `artifacts/verified.jsonl` contract in both paths, then `split` writes the shared
 `artifacts/splits/manifest.json` and `artifacts/sft/{train,val,test}.jsonl`; `make data`
-additionally builds the distilled SFT views (plain / rejection-sampled trajectory), assembles
-the SFT training set, and builds `artifacts/rl/*.parquet` from the same split. Split and reuse
-rules: `docs/data-splits.md`.
+additionally runs Pass@8 difficulty grading (`grade_difficulty`: 8 samples per task at
+`temperature=0.8`, `top_p=0.8`; medium = pass rate 0.25-0.75 -> RL, hard = <0.25 -> cloud teacher
+SFT, easy = >0.75 -> discarded), generates hard-task teacher trajectories with Alibaba Cloud
+Model Studio teachers (`teacher_sft`, `DASHSCOPE_API_KEY` from `.env`), assembles the SFT training
+set (`SFT_DATA_MODE=teacher-hard` by default), and builds medium-only rows with rotating group-bound
+`agent_name` (`mimocode-agent`, `codex-agent`, `cc-agent`) into `artifacts/rl/*.parquet` from the train
+split. Grading requires a live student endpoint (step 4); without `task_grades.json`, student grades
+are absent and the medium RL pool is 0 rows. Local Pass@2 test mode is `make grade-difficulty-local`
+(`DIFFICULTY_LOCAL_TEST=1`: 2 easy, 1 medium, 0 hard). Repo `.env` sets `DIFFICULTY_SAMPLES=3`
+(Pass@3 on local test: 0/3 hard, 1-2/3 medium, 3/3 easy) while the code default without that
+override is Pass@8. Split and reuse rules: `docs/data-splits.md`.
 
 Check: `make dashboard` → Data funnel tab shows kept/dropped per stage; disagreement count is
 0 or explained. Units doctrine: `docs/scale-and-units.md`.
@@ -102,71 +119,132 @@ Check: `make dashboard` → Data funnel tab shows kept/dropped per stage; disagr
 ```bash
 # smoke: single GPU
 bash rtlcodingagent/serve/launch_vllm.sh
-# production Flash line: TP2 + expert parallel on 8 GPUs
-TENSOR_PARALLEL_SIZE=2 ENABLE_EXPERT_PARALLEL=1 bash rtlcodingagent/serve/launch_vllm.sh
-# multi-node: Ray on every node, then ray backend
-DISTRIBUTED_EXECUTOR_BACKEND=ray TENSOR_PARALLEL_SIZE=16 bash rtlcodingagent/serve/launch_vllm.sh
+# Qwen3.5-9B on 2 GPUs (dense model: tensor parallel only, no expert parallel)
+TENSOR_PARALLEL_SIZE=2 bash rtlcodingagent/serve/launch_vllm.sh
+# optional MoE scale-up line (MiMo-V2.6-Pro): enable expert parallel
+MODEL=XiaomiMiMo/MiMo-V2.6-Pro TENSOR_PARALLEL_SIZE=8 ENABLE_EXPERT_PARALLEL=1 bash rtlcodingagent/serve/launch_vllm.sh
+```
+
+`launch_vllm.sh` defaults to `MODEL=Qwen/Qwen3.5-9B`, `--reasoning-parser qwen3` and
+`--language-model-only` (`LANGUAGE_MODEL_ONLY=0` to disable the latter). For thinking rollouts the
+client sends `chat_template_kwargs: {"enable_thinking": true}` (or DashScope top-level
+`enable_thinking: true`). Install the rollout harness from the `mimo-oss` branch before RL:
+
+```bash
+pip install 'git+https://github.com/XiaomiMiMo/mimoagent.git@mimo-oss'
 ```
 
 Check:
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' -d '{
-  "model":"XiaomiMiMo/MiMo-V2.6-Flash",
+  "model":"Qwen/Qwen3.5-9B",
   "messages":[{"role":"user","content":"Write a Verilog 2-to-1 mux."}]}'
 ```
+
+Pass@8 grading uses the same endpoint via `STUDENT_BASE_URL` (`STUDENT_API_KEY` default `local`,
+`STUDENT_MODEL` default `Qwen/Qwen3.5-9B`; `make grade-difficulty`, local test `make grade-difficulty-local`).
+Grades write `artifacts/difficulty/task_grades.json`; rebuild RL pool after grading with
+`python -m rtlcodingagent.data.build_rl_task_pool` (or `make data`). Historical teacher Pass@2 stats
+in `trajectory_stats.json` do not count as student difficulty. The standalone example task in `data/examples/example/task.json`
+(`role: "example"`) is graded separately with
+`python -m rtlcodingagent.data.grade_difficulty --example` and is excluded from train/val/test.
 
 The same endpoint serves rollout, eval and external consumers (`consumers/`: Pi, Codex,
 Claude Code, MiMo Code and DeepSeek Harness demos).
 
-## 5. SFT
+## 5. SFT (hard-task cloud teacher trajectories)
+
+Fill `DASHSCOPE_API_KEY=` in repo-root `.env` (gitignored, never commit) or `export` it in the shell
+(shell wins). Both `make` and direct `python -m` (`env_utils.env_value`) read `.env`; endpoint defaults
+to `DASHSCOPE_COMPATIBLE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`. `teacher_sft.py` calls Alibaba Cloud
+Model Studio's OpenAI-compatible endpoint with `enable_thinking` for `HARD_TEACHER_MODELS`
+(default `qwen4-max`, fallback `qwen3.7-plus`), and keeps only trajectories whose final RTL passes
+Icarus and Verilator. Tasks unsolved by all teachers are dropped into `dropped_ids`.
 
 ```bash
-make train-sft     # verl fsdp_sft_trainer on the SFT training set
-# multi-node:
-make ray-sft
+make teacher-sft-plan   # offline dry run: lists teachers, endpoint, hard train task count
+make data               # funnel + Pass@8 grading + teacher_sft + medium-only RL pool
+# or run teacher SFT alone after grading:
+# make teacher-sft
+
+make train-sft          # 4-bit QLoRA on Qwen/Qwen3.5-9B (ms-swift) -> artifacts/ckpt/sft-qlora
+make sft-merge          # merge LoRA into bf16 -> artifacts/ckpt/sft (input to RL)
+make ray-sft            # optional: submit swift_sft.sh as a Ray job
 ```
 
-The SFT training set combines the plain view and the rejection-sampled trajectory view (G samples
-per task, dual-sim verified, pass count sets difficulty); rejection sampling has no separate
-training stage. Output: `artifacts/ckpt/sft`. Pro-line SFT alternative:
-`NNODES=8 NODE_RANK=0 MASTER_ADDR=<head> bash rtlcodingagent/train/swift_sft.sh` (ms-swift + ZeRO-3).
+Default SFT input is `artifacts/sft/teacher_hard/train.jsonl` via `SFT_DATA_MODE=teacher-hard`
+(assistant turns carry `reasoning_content` plus final RTL in `content`). If teacher trajectories have
+not been generated yet, `build_sft_train_set.py` falls back to the local Pass@2 views with a warning;
+`SFT_DATA_MODE=local-pass2` explicitly selects `train.jsonl` + `trajectories/train.jsonl`. Local test
+mode uses Pass@2 (`DIFFICULTY_LOCAL_TEST=1`, 2 easy / 1 medium / 0 hard); main runs use Pass@8
+(`temperature=0.8`, `top_p=0.8`, medium 2-6 passes). Pro-line full SFT option:
+`SFT_MODE=full MODEL=XiaomiMiMo/MiMo-V2.6-Pro bash rtlcodingagent/train/swift_sft.sh` (ms-swift + ZeRO-3).
 
-Check: loss curve in the logger; `artifacts/ckpt/*/config.json` exists; run a 50-prompt eval
-slice before promoting (step 8).
+Check: loss curve in the logger; `artifacts/ckpt/sft/config.json` exists after `make sft-merge`; run a
+50-prompt eval slice before RL (step 8).
 
-## 6. On-policy distillation (OPD)
+## 6. RL on medium tasks: GRPO / DAPO (group-bound mixed harnesses)
+
+Serve `artifacts/ckpt/sft` with `make serve` (or your vLLM launcher), make sure student medium grades
+exist (`make grade-difficulty` or `make grade-difficulty-local` plus `build_rl_task_pool`), then run
+GRPO or DAPO on medium tasks (`RL_MEDIUM_ONLY=1` default). Each RL row carries one `agent_name`
+rotating over `mimocode-agent`, `codex-agent`, `cc-agent`; verl's `n` repeats per row share that
+harness (group-bound mixing). `harness_registry.py:run_episode` executes mimoagent's white-box
+`MimocodeAgent` / `CodexAgent` / `CCAgent` loops (`mimo-oss` branch). For `codex-agent`, the serving
+endpoint must support `/v1/responses` (Responses API); `CODEX_AGENT_PTC=0` default avoids `code-mode-host`.
+
+`grpo.yaml` uses MiMo verl v1 async partial rollouts with staleness 4:
+`rollout.mode: async`, `trainer.v1.trainer_mode: colocate_async`,
+`trainer.v1.sampler.max_off_policy_threshold: 4` + `max_off_policy_strategy: drop`,
+`use_rollout_log_probs: true`, `loss_agg_mode: prompt-mean`, `filter_groups.enable: true`,
+`reward.custom_reward_function` -> `reward.py:compute_score`.
 
 ```bash
-TENSOR_PARALLEL_SIZE=8 ENABLE_EXPERT_PARALLEL=1 bash rtlcodingagent/serve/launch_teacher.sh   # port 8001
-export OPD_TEACHER_BASE_URL=http://localhost:8001/v1
-make opd-audit     # KL gap on 64 RL-pool prompts -> artifacts/opd/audit.parquet
-make train-opd     # only if the audit shows a meaningful gap
-```
-
-The audit prints `mean_reverse_kl`; near-zero means the teacher adds little and OPD compute
-is better spent on RL. During training, every scored rollout emits an `opd` span (teacher,
-mean KL, stage, reward) into the trace store.
-
-Check: Grafana KL panel trends down; stage distribution shifts from `syntax` / `disagree`
-toward `sim_pass/ppa`.
-
-## 7. RL: GRPO / DAPO / Pro line
-
-```bash
-make train-grpo      # sync, Flash line, 2 nodes
+make train-grpo      # staleness-4 async GRPO on medium tasks (group-bound mixed harnesses)
 make train-dapo      # async, clip-high, filter_groups, overlong buffer
-make train-grpo-pro  # Megatron TP4xPP2xEP8, 8 nodes
-# or submit to the cluster: make ray-grpo / ray-dapo / ray-opd
+make train-grpo-pro  # Megatron scale-up config
+# or run the default pipeline end to end: make train-pipeline  (SFT -> sft-merge -> GRPO)
+# or submit to the cluster: make ray-grpo / ray-dapo
 ```
+
+Do not mix `trainer.v1.sampler.max_off_policy_threshold` with the separate experimental
+`fully_async_policy` (`async_training.partial_rollout` / fractional `staleness_threshold`) keys.
 
 Reward: progressive syntax -> function -> PPA ladder (`docs/reward-design.md`). Knobs:
 `REWARD_USE_PPA`, `REWARD_W_SYN/_FUN/_PPA`. Verification cost is bounded by layer gating and
-(code hash, constraints) caching; size the sandbox pool so dual-sim finishes inside the
-rollout window (`docs/distributed.md` sizing math).
+(code hash, constraints) caching; size the sandbox pool so dual-sim finishes inside the rollout
+window (`docs/distributed.md` sizing math).
 
-Check: reward mean rises while `disagree` rate stays < 1%; group advantage variance is
-non-zero (the ladder's purpose); async policy lag <= `max_policy_lag`.
+Check: reward mean rises while `disagree` rate stays < 1%; group advantage variance is non-zero;
+staleness stays bounded (`partial/avg_staleness`, evictions at `max_off_policy_threshold: 4`) and
+`ctx_response_length/mean` shows no downward length-collapse trend from partial-rollout resumes.
+
+## 7. Optional post-RL MOPD (off by default)
+
+OPD is not part of the default pipeline. When you have trained domain experts (for example separate
+RL specialists) and want to merge them into the RL student checkpoint, enable MOPD explicitly after
+RL:
+
+```bash
+# teacher endpoint on :8001 (only if not using an API teacher); point OPD_TEACHER_MODEL at it
+TENSOR_PARALLEL_SIZE=8 ENABLE_EXPERT_PARALLEL=1 bash rtlcodingagent/serve/launch_teacher.sh
+export OPD_TEACHER_BASE_URL=http://localhost:8001/v1
+make opd-audit                          # post-RL KL gap check -> artifacts/opd/audit.parquet
+MOPD_ENABLED=true make train-mopd       # runs opd.yaml (student model.path = artifacts/ckpt/rl) -> artifacts/ckpt/mopd
+# equivalent alias: MOPD_ENABLED=true make train-opd
+# plain `make train-mopd` or `make train-opd` without MOPD_ENABLED prints a skip message and exits 0
+```
+
+`make opd-audit` prints `mean_reverse_kl`; near-zero means teachers add little on-policy signal, so
+skipping MOPD (the default) is best. MOPD combines dense reverse-KL reward with the gated outcome
+reward (`docs/training-objectives.md`); every scored rollout emits an `opd` span (teacher, mean KL,
+stage, reward) into the trace store. Optional cloud Model Studio OPD templates
+(`bailian_opd.yaml`, `make bailian-opd-plan` / `make bailian-opd-submit`) likewise apply only to an
+explicitly requested post-RL run.
+
+Check (when enabled): Grafana KL panel trends down; stage distribution shifts from `syntax` /
+`disagree` toward `sim_pass` / `ppa`.
 
 ## 8. Evaluation and the release gate
 
@@ -212,5 +290,5 @@ production behavior back to data and training config (`docs/ops-runbook.md`).
 | vLLM OOM at startup | `MAX_MODEL_LEN` x concurrency | lower len/utilization, raise TP |
 | NCCL hang | fabric / straggler | `NCCL_ASYNC_ERROR_HANDLING=1`, resume from checkpoint |
 | Ray object store spill | batch pressure | raise object_store_memory, lower concurrency |
-| OPD KL ~ 0 | teacher already matches student | skip OPD, spend compute on RL |
+| MOPD KL ~ 0 (only if MOPD enabled) | teacher already matches the RL student | skip MOPD (already off by default), keep the RL checkpoint |
 | `/ppa` area = 0 | liberty missing or synth failed | read `/ppa` log; place liberty under `rtlcodingagent/sandbox/pdk/` |

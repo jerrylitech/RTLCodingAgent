@@ -1,9 +1,20 @@
+# GRPO on MiMo-V2.6 code-recipe async stack (github.com/XiaomiMiMo/verl, mimo-oss branch).
+# Async partial rollouts with staleness bound 4: v1 colocate_async keeps rollout in flight across
+# weight updates; trainer.v1.sampler bounds how many model versions a prompt group can span to 4
+# (paper section 5.1 staleness=4; MiMo code recipe train.yaml used 2), evicting older groups
+# (strategy: drop) and filtering all-pass/all-fail zero-advantage groups (filter_groups, section 6.3).
+# Rollout-side token logprobs recorded at generation time are reused as mu_old (use_rollout_log_probs)
+# instead of recomputing inference logprobs for resumed partial rollouts (paper section 4.1).
+# Each row's agent_name in build_rl_task_pool.py binds its whole GRPO group to one white-box harness
+# (mimocode-agent / codex-agent / cc-agent) - group-bound multi-harness mixing (paper section 6.2).
 data:
   train_files: artifacts/rl/train.parquet
   val_files: artifacts/rl/val.parquet
   prompt_key: prompt
-  max_prompt_length: 4096
-  max_response_length: 4096
+  max_prompt_length: 8192
+  max_response_length: 16384
+  train_batch_size: 64
+  gen_batch_size: 64
 actor_rollout_ref:
   model:
     path: artifacts/ckpt/sft
@@ -11,32 +22,43 @@ actor_rollout_ref:
     strategy: fsdp
     optim:
       lr: 1.0e-6
-    ppo_mini_batch_size: 64
-    ppo_micro_batch_size_per_gpu: 2
+    ppo_mini_batch_size: 16
+    ppo_micro_batch_size_per_gpu: 1
+    use_rollout_log_probs: true
+    loss_agg_mode: prompt-mean
+    use_kl_loss: false
   rollout:
     name: vllm
-    mode: sync
+    mode: async
     n: 8
     temperature: 1.0
+    top_p: 1.0
     gpu_memory_utilization: 0.6
-    tensor_model_parallel_size: 2
-    # MoE expert parallel across the rollout group; exact verl key pinned at kickoff
-    enable_expert_parallel: true
+    tensor_model_parallel_size: 1
+    # dense Qwen3.5-9B student: expert parallel disabled
+    enable_expert_parallel: false
+    calculate_log_probs: true
+    # In-process RTL episodes use rtlcodingagent.harness.harness_registry:run_episode
+    # (each row's agent_name is group-bound). For cluster AgentLoop serving, wire
+    # rollout.agent.agent_loop_config_path or MiMo's uni_agent mimoagent runner
+    # (MIMOAGENT_HARNESS_SPEC with MIXED_HARNESS_MODE=prompt - see docs/training-objectives.md).
     agent:
-      # multi-harness dispatch: each row's agent_name picks its harness adapter
-      # (rtlcodingagent loop, mimoagent, pi, mini-swe-agent) - see harness_registry.py
-      loop: rtlcodingagent.harness.harness_registry:run_episode
       max_turns: 6
   ref:
-    log_prob_micro_batch_size_per_gpu: 2
+    log_prob_micro_batch_size_per_gpu: 1
 algorithm:
   adv_estimator: grpo
+  group_advantage_by_harness: false
+  filter_groups:
+    enable: true
+    metric: reward
+    max_inflight_gen_batches: 2
   kl_ctrl:
-    kl_coef: 0.001
-reward_model:
+    kl_coef: 0.0
+reward:
   custom_reward_function:
     path: rtlcodingagent/train/reward.py
-    name: compute_reward
+    name: compute_score
 trainer:
   nnodes: 2
   n_gpus_per_node: 8
@@ -44,4 +66,14 @@ trainer:
   save_freq: 50
   test_freq: 25
   project_name: rtlcodingagent
-  experiment_name: grpo-flash
+  experiment_name: grpo-mixed-harness-staleness4
+  use_v1: true
+  v1:
+    trainer_mode: colocate_async
+    colocate_async:
+      num_warmup_batches: 1
+    sampler:
+      max_off_policy_threshold: 4
+      max_off_policy_strategy: drop
+transfer_queue:
+  enable: true

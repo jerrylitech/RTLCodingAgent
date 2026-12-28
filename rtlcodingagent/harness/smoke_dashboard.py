@@ -2,20 +2,21 @@
 
 Reads `artifacts/smoke/` (`smoke-report.json`, `episode-trace.json`), local
 pipeline artifacts and repository configs, then writes `dashboard.html` plus
-`scale-telemetry.json` next to them. Every lifecycle tab renders this run's
-actual local artifacts and configs. The DOCS tab renders the bilingual Markdown
-documentation from `README.md` and `docs/*.md` as grouped sub-documents.
+`scale-telemetry.json` next to them. The task switcher offers `example`
+(reference-scale industrial budget snapshot) and `test` (latest local smoke
+run, overwritten on every run under the fixed task key `test`). The DOCS tab
+renders the bilingual Markdown documentation from `README.md` and `docs/*.md`
+as grouped sub-documents.
 """
 
 from __future__ import annotations
 
 import json
 import pathlib
-from datetime import datetime
 
-from rtlcodingagent.data.instruction_spec import SPEC_REL_PATH, load_instruction_spec
-
+from . import reference_stage_views as ref_views
 from .dashboard_actuals import build_actual_dashboard_telemetry
+from .dashboard_telemetry import build_dashboard_telemetry
 from .dashboard_visual_components import (
     SCRIPT,
     STYLE,
@@ -34,7 +35,6 @@ from .dashboard_visual_components import (
     feedback_form,
     funnel_table,
     histogram_chart,
-    instruction_spec_manager,
     kpi_grid,
     language_switcher,
     load_docs_sections,
@@ -51,6 +51,7 @@ from .dashboard_visual_components import (
     task_switcher,
     theme_switcher,
 )
+from .stage_sections import mermaid_diagram, stage_section
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPO_URL = "https://github.com/jerrylitech/RTLCodingAgent"
@@ -152,13 +153,8 @@ TASK_STAGE_KEYS = (
 )
 
 
-def _task_key_from_path(report_path: pathlib.Path) -> str:
-    stamp = (
-        datetime.fromtimestamp(report_path.stat().st_mtime)
-        if report_path.exists()
-        else datetime.now()
-    )
-    return stamp.strftime("%Y%m%d-%H%M-test")
+EXAMPLE_TASK_KEY = "example"
+TEST_TASK_KEY = "test"
 
 
 STAGE_TEST_COMMANDS = {
@@ -195,8 +191,8 @@ STAGE_TEST_DESCRIPTIONS = {
         "启用模型档位运行 smoke profile，检查模型客户端配置与生成。",
     ),
     "training": (
-        "Runs the local training smoke configuration and verifies SFT / OPD / RL artifacts.",
-        "运行本地训练 smoke 配置，检查 SFT / OPD / RL 产物。",
+        "Shows default SFT -> RL training stages plus optional MOPD (off by default) and local OPSD reports.",
+        "展示默认 SFT -> RL 训练阶段，以及默认关闭的可选 MOPD 与本地 OPSD 报告。",
     ),
     "inference": (
         (
@@ -266,274 +262,76 @@ def _inline_file(
     return subsection(label_en, label_zh, f"{source}<pre>{esc(text)}</pre>")
 
 
-def _json_text(value: object) -> str:
-    if isinstance(value, str):
-        return value
-    return json.dumps(value, ensure_ascii=False, indent=2)
+def _local_pipeline_mermaid(data: dict) -> str:
+    outputs: dict[str, str] = {}
+    for row in (data.get("stages") or {}).get("rows", []):
+        outputs[str(row.get("stage_en", ""))] = str(row.get("output", "0")).replace(",", "")
+    splits = {str(r.get("split", "")): r for r in (data.get("splits") or {}).get("rows", [])}
+    scheme = str(data.get("student_scheme_label") or "Pass@3")
+    k_text = scheme.split("@")[-1]
+    k = int(k_text) if k_text.isdigit() and int(k_text) >= 2 else 0
+    hard_label = f"hard 0/{k}" if k else "hard"
+    med_label = f"medium 1-{k - 1}/{k}" if k else "medium"
+    easy_label = f"easy {k}/{k}" if k else "easy"
 
+    def _verified_count(split: str) -> str:
+        return str(splits.get(split, {}).get("verified", "0")).replace(",", "")
 
-def _rollout_text(messages: list[dict]) -> str:
-    parts: list[str] = []
-    for index, message in enumerate(messages, start=1):
-        role = str(message.get("role", ""))
-        content = str(message.get("content") or "")
-        block = f"[{index}] {role}"
-        if content:
-            block += f"\n{content}"
-        tool_calls = message.get("tool_calls") or []
-        if tool_calls:
-            block += "\n" + json.dumps(tool_calls, ensure_ascii=False, indent=2)
-        if message.get("name"):
-            block += f"\nname: {message['name']}"
-        parts.append(block)
-    return "\n\n".join(parts)
-
-
-def _trajectory_rollouts() -> dict[str, str]:
-    path = REPO_ROOT / "artifacts" / "sft" / "trajectories" / "train.jsonl"
-    rollouts: dict[str, str] = {}
-    if not path.exists():
-        return rollouts
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        task_id = str(item.get("task_id", ""))
-        messages = [m for m in item.get("messages") or [] if isinstance(m, dict)]
-        if task_id and task_id not in rollouts and messages:
-            rollouts[task_id] = _rollout_text(messages)
-    return rollouts
-
-
-def _sft_train_rows() -> str:
-    path = REPO_ROOT / "artifacts" / "sft" / "train_set.jsonl"
-    rows = []
-    details = []
-    titles = []
-    if path.exists():
-        for index, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            messages = [m for m in item.get("messages") or [] if isinstance(m, dict)]
-            user = next(
-                (str(m.get("content") or "") for m in messages if m.get("role") == "user"),
-                "",
-            )
-            assistant_messages = [
-                str(m.get("content") or "")
-                for m in messages
-                if m.get("role") == "assistant" and str(m.get("content") or "").strip()
-            ]
-            assistant = assistant_messages[-1] if assistant_messages else ""
-            user_chars = sum(
-                len(str(m.get("content") or "")) for m in messages if m.get("role") == "user"
-            )
-            assistant_chars = sum(
-                len(str(m.get("content") or "")) for m in messages if m.get("role") == "assistant"
-            )
-            preview = assistant.replace("\n", " ")[:96]
-            rows.append(
-                [
-                    str(index),
-                    str(user_chars),
-                    str(assistant_chars),
-                    f"<code>{esc(preview)}</code>",
-                ]
-            )
-            details.append(
-                [
-                    {"label_en": "Row", "label_zh": "行号", "value": str(index)},
-                    {
-                        "label_en": "User chars",
-                        "label_zh": "user 字符数",
-                        "value": str(user_chars),
-                    },
-                    {
-                        "label_en": "Assistant chars",
-                        "label_zh": "assistant 字符数",
-                        "value": str(assistant_chars),
-                    },
-                    {
-                        "label_en": "Messages",
-                        "label_zh": "消息数",
-                        "value": str(len(messages)),
-                    },
-                    {"label_en": "User message", "label_zh": "user 消息", "value": user},
-                    {
-                        "label_en": "Assistant message / code",
-                        "label_zh": "assistant 消息 / 设计代码",
-                        "value": assistant,
-                    },
-                    {
-                        "label_en": "Full rollout",
-                        "label_zh": "完整 rollout",
-                        "value": _rollout_text(messages),
-                    },
-                ]
-            )
-            titles.append(f"#{index}")
-    if not rows:
-        return "<p>No rows in artifacts/sft/train_set.jsonl.</p>"
-    return data_table(
-        [
-            ("#", "#"),
-            ("user chars", "user 字符数"),
-            ("assistant chars", "assistant 字符数"),
-            ("assistant preview", "assistant 预览"),
-        ],
-        rows,
-        details,
-        titles,
-    )
-
-
-def _rl_pool_rows() -> str:
-    path = REPO_ROOT / "artifacts" / "rl" / "train.parquet"
-    if not path.exists():
-        return "<p>No rows in artifacts/rl/train.parquet.</p>"
-    try:
-        import pyarrow.parquet as pq
-
-        parquet_rows = pq.read_table(path).to_pylist()
-    except Exception:  # noqa: BLE001 - optional parquet reader
-        return "<p>Parquet reader unavailable for artifacts/rl/train.parquet.</p>"
-    rows = []
-    details = []
-    titles = []
-    rollouts = _trajectory_rollouts()
-    for index, item in enumerate(parquet_rows, start=1):
-        extra = item.get("extra_info") or {}
-        if isinstance(extra, str):
-            try:
-                extra = json.loads(extra)
-            except json.JSONDecodeError:
-                extra = {}
-        prompt = item.get("prompt")
-        prompt_text = _json_text(prompt) if prompt is not None else ""
-        prompt_chars = len(prompt_text)
-        reward = item.get("reward_model") or {}
-        if isinstance(reward, str):
-            try:
-                reward = json.loads(reward)
-            except json.JSONDecodeError:
-                reward = {}
-        ground_truth = reward.get("ground_truth", "") if isinstance(reward, dict) else ""
-        ground_truth_text = _json_text(ground_truth)
-        instance_id = str(extra.get("instance_id", ""))
-        raw_instance = extra.get("instance_json") if isinstance(extra, dict) else None
-        if raw_instance:
-            try:
-                instance_obj = (
-                    json.loads(raw_instance) if isinstance(raw_instance, str) else raw_instance
-                )
-                instance_text = json.dumps(instance_obj, ensure_ascii=False, indent=2)
-            except json.JSONDecodeError:
-                instance_text = str(raw_instance)
-        else:
-            instance_text = ""
-        rollout_text = rollouts.get(instance_id) or (
-            "No rollout artifact found for this instance in artifacts/sft/trajectories/train.jsonl."
-        )
-        rows.append(
-            [
-                str(index),
-                f"<code>{esc(instance_id)}</code>",
-                esc(item.get("data_source", "")),
-                esc(item.get("ability", "")),
-                str(prompt_chars),
-                str(len(ground_truth_text)),
-            ]
-        )
-        details.append(
-            [
-                {"label_en": "Row", "label_zh": "行号", "value": str(index)},
-                {"label_en": "instance_id", "label_zh": "instance_id", "value": instance_id},
-                {
-                    "label_en": "data_source",
-                    "label_zh": "data_source",
-                    "value": str(item.get("data_source", "")),
-                },
-                {
-                    "label_en": "ability",
-                    "label_zh": "ability",
-                    "value": str(item.get("ability", "")),
-                },
-                {
-                    "label_en": "prompt chars",
-                    "label_zh": "prompt 字符数",
-                    "value": str(prompt_chars),
-                },
-                {"label_en": "Prompt", "label_zh": "Prompt", "value": prompt_text},
-                {
-                    "label_en": "ground_truth chars",
-                    "label_zh": "ground_truth 字符数",
-                    "value": str(len(ground_truth_text)),
-                },
-                {
-                    "label_en": "ground_truth",
-                    "label_zh": "ground_truth",
-                    "value": ground_truth_text,
-                },
-                {
-                    "label_en": "reward_model",
-                    "label_zh": "reward_model",
-                    "value": _json_text(reward),
-                },
-                {
-                    "label_en": "Original task",
-                    "label_zh": "原始任务",
-                    "value": instance_text or _json_text(extra),
-                },
-                {
-                    "label_en": "Rollout",
-                    "label_zh": "Rollout",
-                    "value": rollout_text,
-                },
-                {
-                    "label_en": "extra_info",
-                    "label_zh": "extra_info",
-                    "value": _json_text(extra),
-                },
-            ]
-        )
-        titles.append(f"#{index}")
-    if not rows:
-        return "<p>No rows in artifacts/rl/train.parquet.</p>"
-    return data_table(
-        [
-            ("#", "#"),
-            ("instance_id", "instance_id"),
-            ("data_source", "data_source"),
-            ("ability", "ability"),
-            ("prompt chars", "prompt 字符数"),
-            ("ground_truth chars", "ground_truth 字符数"),
-        ],
-        rows,
-        details,
-        titles,
-    )
+    lines = [
+        "flowchart LR",
+        '  subgraph OFFLINE ["本地离线数据流水线"]',
+        f'    RAW["原始 RTL raw.jsonl ({outputs.get("ingest", "0")})"] --> NORM["规范化 normalize ({outputs.get("normalize", "0")})"]',
+        f'    NORM --> DEDUP["去重 deduplicate ({outputs.get("deduplicate", "0")})"]',
+        f'    DEDUP --> ANN["规格标注 annotate ({outputs.get("annotate", "0")})"]',
+        f'    ANN --> ALIGN["端口对齐 align_ports ({outputs.get("align_ports", "0")})"]',
+        f'    ALIGN --> VER["双仿真与门禁 verify ({outputs.get("verify_dual_sim", "0")})"]',
+        "  end",
+        f'  VER --> SPLIT["切分 split seed 42 (train {_verified_count("train")} / val {_verified_count("val")} / test {_verified_count("test")})"]',
+        f'  SPLIT --> GRADE["学生 {scheme} 难度分级"]',
+        f'  GRADE -->|"{hard_label}"| SFT["分配 sft"]',
+        "  SPLIT --> SFT",
+        f'  GRADE -->|"{med_label}"| RL["分配 rl"]',
+        f'  GRADE -->|"{easy_label}"| DROP["分配 discard: 舍弃"]',
+        '  VER --> VIEW["数据视图 Data view"]',
+        "  SFT --> VIEW",
+        "  RL --> VIEW",
+    ]
+    return mermaid_diagram("\n".join(lines))
 
 
 def _actual_training_body(actual: dict) -> str:
-    local_parts = [kpi_grid(actual["kpis"]), _kv_rows(actual.get("rows", []))]
+    overview_extra = ""
+    if actual.get("artifacts"):
+        overview_extra += subsection(
+            "Training data views", "训练数据视图", render_table(actual["artifacts"])
+        )
+    diagnostics = _kv_rows(actual.get("rows", []))
     if actual.get("steps"):
-        local_parts.append(subsection("Steps", "步指标", render_table(actual["steps"])))
-    opd_body = subsection("Local", "本地", "\n".join(local_parts)) + subsection(
-        "Cloud", "云端", render_table(actual["opd_cloud"])
+        diagnostics += subsection("Steps", "步指标", render_table(actual["steps"]))
+    if not diagnostics:
+        diagnostics = render_table(actual["opd_cloud"])
+    opd_body = subsection("Cloud", "云端", render_table(actual["opd_cloud"]))
+    return "\n".join(
+        [
+            stage_section("training", 0, kpi_grid(actual["kpis"]) + overview_extra),
+            stage_section(
+                "training",
+                1,
+                subsection("SFT", "SFT", render_table(actual["sft"]))
+                + subsection("RL", "RL", render_table(actual["rl"])),
+            ),
+            stage_section("training", 2, diagnostics),
+            stage_section(
+                "training",
+                3,
+                subsection(
+                    "MOPD / OPD after RL",
+                    "MOPD / RL 后可选 OPD",
+                    opd_body,
+                ),
+            ),
+        ]
     )
-    sections = [
-        section("SFT", "SFT", render_table(actual["sft"])),
-        section("OPD", "OPD", opd_body),
-        section("RL", "RL", render_table(actual["rl"])),
-    ]
-    return "\n".join(sections)
 
 
 def _docs_body(root: pathlib.Path = REPO_ROOT) -> str:
@@ -558,52 +356,54 @@ def _data_body(tel: dict) -> str:
             for chart in data.get("profile_charts", [])
         ]
     )
-    parts = [
-        section(
-            "Data pipeline",
-            "数据流程",
-            kpi_grid(data["kpis"])
-            + subsection(
-                "Stage counts", "阶段计数", funnel_table(data["stages"], "output", "dropped")
-            )
-            + subsection("Split counts", "切分计数", render_table(data["splits"])),
-        ),
-        section("Dataset distributions", "数据分布", profile),
-        section(
-            "Instruction spec",
-            "指令规范",
-            instruction_spec_manager(load_instruction_spec(), SPEC_REL_PATH),
-        ),
-        section(
-            "Dataset browser",
-            "样本浏览器",
-            dataset_browser(data["dataset_browser"]),
-        ),
-        section("Mixing", "数据配比", render_table(data["mix"])),
-        section(
-            "Split manifest",
-            "切分 manifest",
-            _inline_file("artifacts/splits/manifest.json", "manifest.json", "manifest.json"),
-        ),
-    ]
-    artifacts = (tel.get("training") or {}).get("artifacts")
-    if artifacts:
-        parts.append(section("Training data views", "训练数据视图", render_table(artifacts)))
-    parts.extend(
+    return "\n".join(
         [
-            section(
-                "SFT train rows",
-                "SFT 训练集行",
-                _sft_train_rows(),
+            stage_section(
+                "data",
+                0,
+                _local_pipeline_mermaid(data)
+                + kpi_grid(data["kpis"])
+                + subsection(
+                    "Stage counts",
+                    "阶段计数",
+                    funnel_table(data["stages"], "output", "dropped"),
+                )
+                + subsection("Split counts", "切分计数", render_table(data["splits"])),
             ),
-            section(
-                "RL train pool rows",
-                "RL 训练池行",
-                _rl_pool_rows(),
+            stage_section("data", 1, profile),
+            stage_section(
+                "data",
+                2,
+                subsection(
+                    "Mixing ratios and the golden ratio",
+                    "配比口径与黄金配比",
+                    render_table(data["mixing_concepts"]),
+                )
+                + subsection(
+                    "RL task bucket mix",
+                    "RL 跨任务桶配比",
+                    render_table(data["task_bucket_mix"]),
+                    "Target shares are starting ablation points from dataset-budget.yaml (min 5% per admitted bucket); current columns are measured task counts, not token shares.",
+                    "目标值来自 dataset-budget.yaml 的消融起始配比（每个准入桶保 5% 下限）；当前列为实测任务数及占比，规划口径为单 epoch token 占比。",
+                )
+                + subsection(
+                    "SFT source mix",
+                    "SFT 来源与形态配比",
+                    render_table(data["sft_source_mix"]),
+                    "train_set.jsonl currently concatenates plain train rows and local rejection trajectories because teacher_hard/train.jsonl is absent; SFT_DATA_MODE=teacher-hard switches to verified cloud teacher trajectories once generated.",
+                    "当前 train_set.jsonl 因缺少 teacher_hard/train.jsonl 回退为本地 plain 训练视图与本地拒绝采样轨迹拼接；生成教师轨迹后由 SFT_DATA_MODE=teacher-hard 切换为云端难题教师轨迹。",
+                )
+                + subsection(
+                    "Student difficulty routing",
+                    "学生难度分流明细",
+                    render_table(data["student_difficulty"]),
+                    "Routing assigns each task to sft, rl or discard; it is an admission rule rather than a token mixing ratio.",
+                    "分流决定题目进入 sft、rl 还是 discard 池，是准入规则而非 token 混合比例。",
+                ),
             ),
+            stage_section("data", 3, dataset_browser(data["dataset_browser"])),
         ]
     )
-    return "\n".join(parts)
 
 
 def _annotation_body(tel: dict) -> str:
@@ -624,25 +424,19 @@ def _model_body(tel: dict) -> str:
     model = tel["model"]
     return "\n".join(
         [
-            section(
-                "Model and training configs",
-                "模型与训练配置",
-                kpi_grid(model["kpis"]) + render_table(model["configs"]),
-            ),
-            section("Model runs", "模型运行", render_table(model["runs"])),
-            section(
-                "OPSD report",
-                "OPSD 报告",
-                _inline_file(
-                    "artifacts/opd/local/opsd_report.json",
-                    "opsd_report.json",
-                    "opsd_report.json",
-                    max_chars=12000,
+            stage_section(
+                "model",
+                0,
+                kpi_grid(model["kpis"])
+                + subsection(
+                    "Model and training configs",
+                    "模型与训练配置",
+                    render_table(model["configs"]),
                 ),
             ),
-            section(
-                "Training config files",
-                "训练配置文件",
+            stage_section(
+                "model",
+                1,
                 "\n".join(
                     [
                         _inline_file(
@@ -663,6 +457,21 @@ def _model_body(tel: dict) -> str:
                     ]
                 ),
             ),
+            stage_section(
+                "model",
+                2,
+                subsection("Model runs", "模型运行", render_table(model["runs"])),
+            ),
+            stage_section(
+                "model",
+                3,
+                _inline_file(
+                    "artifacts/opd/local/opsd_report.json",
+                    "opsd_report.json",
+                    "opsd_report.json",
+                    max_chars=12000,
+                ),
+            ),
         ]
     )
 
@@ -675,20 +484,28 @@ def _inference_body(tel: dict) -> str:
     inference = tel["inference"]
     return "\n".join(
         [
-            section(
-                "Serving and rollout",
-                "服务与 rollout",
+            stage_section(
+                "inference",
+                0,
                 kpi_grid(inference["kpis"])
                 + subsection(
-                    "Endpoint defaults", "端点默认值", render_table(inference["endpoints"])
-                )
-                + subsection(
-                    "OPD rollout config", "OPD rollout 配置", render_table(inference["rollout"])
+                    "Endpoint defaults",
+                    "端点默认值",
+                    render_table(inference["endpoints"]),
                 ),
             ),
-            section(
-                "Serving scripts and report",
-                "服务脚本与报告",
+            stage_section(
+                "inference",
+                1,
+                subsection(
+                    "Serving and rollout",
+                    "服务与 rollout",
+                    render_table(inference["rollout"]),
+                ),
+            ),
+            stage_section(
+                "inference",
+                2,
                 "\n".join(
                     [
                         _inline_file(
@@ -701,6 +518,14 @@ def _inference_body(tel: dict) -> str:
                             "launch_teacher.sh",
                             "launch_teacher.sh",
                         ),
+                    ]
+                ),
+            ),
+            stage_section(
+                "inference",
+                3,
+                "\n".join(
+                    [
                         _inline_file(
                             "rtlcodingagent/serve/benchmark_throughput.py",
                             "benchmark_throughput.py",
@@ -729,30 +554,23 @@ def _harness_body(tel: dict, trace: dict) -> str:
     )
     return "\n".join(
         [
-            section(
-                "Harness overview",
-                "Harness 概览",
+            stage_section(
+                "harness",
+                0,
                 kpi_grid(harness["kpis"]),
             ),
-            section("Episode turns", "Episode 轮次", render_table(harness["turns"])),
-            section("Harness registry", "Harness 注册表", render_table(harness["harnesses"])),
-            section("Tool schemas", "工具 schema", render_table(harness["tools"])),
-            section("Final RTL", "最终 RTL", final_rtl_block),
-            section(
-                "Episode trace and harness source",
-                "Episode trace 与 harness 源码",
-                "\n".join(
+            stage_section(
+                "harness",
+                1,
+                subsection("Episode turns", "Episode 轮次", render_table(harness["turns"]))
+                + subsection("Tool schemas", "工具 schema", render_table(harness["tools"])),
+            ),
+            stage_section(
+                "harness",
+                2,
+                subsection("Harness registry", "Harness 注册表", render_table(harness["harnesses"]))
+                + "\n".join(
                     [
-                        _inline_file(
-                            "artifacts/smoke/episode-trace.json",
-                            "episode-trace.json",
-                            "episode-trace.json",
-                        ),
-                        _inline_file(
-                            "artifacts/smoke/smoke-report.json",
-                            "smoke-report.json",
-                            "smoke-report.json",
-                        ),
                         _inline_file(
                             "rtlcodingagent/harness/harness_registry.py",
                             "harness_registry.py",
@@ -766,6 +584,25 @@ def _harness_body(tel: dict, trace: dict) -> str:
                     ]
                 ),
             ),
+            stage_section(
+                "harness",
+                3,
+                subsection("Final RTL", "最终 RTL", final_rtl_block)
+                + "\n".join(
+                    [
+                        _inline_file(
+                            "artifacts/smoke/episode-trace.json",
+                            "episode-trace.json",
+                            "episode-trace.json",
+                        ),
+                        _inline_file(
+                            "artifacts/smoke/smoke-report.json",
+                            "smoke-report.json",
+                            "smoke-report.json",
+                        ),
+                    ]
+                ),
+            ),
         ]
     )
 
@@ -774,18 +611,28 @@ def _eval_body(tel: dict) -> str:
     evaluation = tel["eval"]
     return "\n".join(
         [
-            section(
-                "Eval summary",
-                "评测摘要",
+            stage_section(
+                "eval",
+                0,
                 kpi_grid(evaluation["kpis"]),
             ),
-            section("Baseline suites", "基线套件", render_table(evaluation["suites"])),
-            section(
-                "Frozen internal benchmark", "冻结内部基准", render_table(evaluation["internal"])
+            stage_section(
+                "eval",
+                1,
+                subsection("Baseline suites", "基线套件", render_table(evaluation["suites"])),
             ),
-            section(
-                "Eval artifacts",
-                "评测产物",
+            stage_section(
+                "eval",
+                2,
+                subsection(
+                    "Frozen internal benchmark",
+                    "冻结内部基准",
+                    render_table(evaluation["internal"]),
+                ),
+            ),
+            stage_section(
+                "eval",
+                3,
                 "\n".join(
                     [
                         _inline_file(
@@ -814,16 +661,24 @@ def _safety_body(tel: dict) -> str:
     safety = tel["safety"]
     return "\n".join(
         [
-            section(
-                "Safety checks",
-                "安全检查",
+            stage_section(
+                "safety",
+                0,
                 kpi_grid(safety["kpis"]),
             ),
-            section("Probe values", "探针值", render_table(safety["checks"])),
-            section("Contamination policy", "污染策略", render_table(safety["policy"])),
-            section(
-                "Safety artifacts",
-                "安全产物",
+            stage_section(
+                "safety",
+                1,
+                subsection("Probe values", "探针值", render_table(safety["checks"])),
+            ),
+            stage_section(
+                "safety",
+                2,
+                subsection("Contamination policy", "污染策略", render_table(safety["policy"])),
+            ),
+            stage_section(
+                "safety",
+                3,
                 "\n".join(
                     [
                         _inline_file(
@@ -847,19 +702,31 @@ def _ops_body(tel: dict) -> str:
     ops = tel["ops"]
     return "\n".join(
         [
-            section(
-                "Ops overview",
-                "运维概览",
-                kpi_grid(ops["kpis"]),
+            stage_section(
+                "ops",
+                0,
+                kpi_grid(ops["kpis"])
+                + subsection(
+                    "Feedback and augmentation",
+                    "反馈与增强",
+                    render_table(ops["feedback"]),
+                ),
             ),
-            section("Stage timings", "阶段耗时", render_table(ops["timings"])),
-            section("Trace spans", "Trace span", render_table(ops["traces"])),
-            section("Feedback and augmentation", "反馈与增强", render_table(ops["feedback"])),
-            section("Telemetry services", "遥测服务", render_table(ops["services"])),
-            section("Alert rules", "告警规则", render_table(ops["alerts"])),
-            section(
-                "Ops artifacts and configs",
-                "运维产物与配置",
+            stage_section(
+                "ops",
+                1,
+                subsection("Stage timings", "阶段耗时", render_table(ops["timings"]))
+                + subsection("Trace spans", "Trace span", render_table(ops["traces"])),
+            ),
+            stage_section(
+                "ops",
+                2,
+                subsection("Telemetry services", "遥测服务", render_table(ops["services"]))
+                + subsection("Alert rules", "告警规则", render_table(ops["alerts"])),
+            ),
+            stage_section(
+                "ops",
+                3,
                 "\n".join(
                     [
                         _inline_file(
@@ -1022,8 +889,9 @@ def render_smoke_dashboard(
     task_key: str | None = None,
 ) -> str:
     tel = telemetry if telemetry is not None else build_actual_dashboard_telemetry()
-    active_task = task_key or datetime.now().strftime("%Y%m%d-%H%M-test")
-    bodies = {
+    ref_tel = build_dashboard_telemetry()
+    default_task = task_key if task_key in (EXAMPLE_TASK_KEY, TEST_TASK_KEY) else EXAMPLE_TASK_KEY
+    test_bodies = {
         "data": _data_body(tel),
         "model": _model_body(tel),
         "training": _training_body(tel),
@@ -1032,6 +900,19 @@ def render_smoke_dashboard(
         "eval": _eval_body(tel),
         "safety": _safety_body(tel),
         "ops": _ops_body(tel),
+    }
+    example_bodies = {
+        "data": ref_views._data_body(ref_tel),
+        "model": ref_views._model_body(ref_tel),
+        "training": ref_views._training_body(ref_tel),
+        "inference": ref_views._inference_body(ref_tel),
+        "harness": ref_views._harness_body(ref_tel),
+        "eval": ref_views._eval_body(ref_tel),
+        "safety": ref_views._safety_body(ref_tel),
+        "ops": ref_views._ops_body(ref_tel),
+    }
+    bodies = {
+        **test_bodies,
         "annotation": _annotation_body(tel),
         "feedback": _feedback_body(tel),
         "people": _people_body(),
@@ -1042,14 +923,28 @@ def render_smoke_dashboard(
     for key in STAGE_ORDER:
         body = bodies[key]
         if key in TASK_STAGE_KEYS:
-            body = task_panel(active_task, body, active=True)
+            body = task_panel(
+                EXAMPLE_TASK_KEY,
+                example_bodies[key],
+                active=default_task == EXAMPLE_TASK_KEY,
+            ) + "\n" + task_panel(
+                TEST_TASK_KEY,
+                test_bodies[key],
+                active=default_task == TEST_TASK_KEY,
+            )
         sections.append(stage_panel(key, body, active=key == STAGE_ORDER[0]))
     header = dashboard_header(
         "💻 RTL Coding Agent",
         "💻 RTL Coding Agent",
         theme_switcher()
         + language_switcher()
-        + task_switcher([(active_task, active_task, active_task)])
+        + task_switcher(
+            [
+                (EXAMPLE_TASK_KEY, "example", "example"),
+                (TEST_TASK_KEY, "test", "test"),
+            ],
+            active=default_task,
+        )
         + account_switcher(),
         github_url=REPO_URL,
     )
@@ -1089,7 +984,7 @@ def write_smoke_dashboard(out_dir: pathlib.Path) -> pathlib.Path:
             trace,
             telemetry=telemetry,
             docs_root=REPO_ROOT,
-            task_key=_task_key_from_path(report_path),
+            task_key=TEST_TASK_KEY,
         ),
         encoding="utf-8",
     )
@@ -1122,7 +1017,7 @@ def write_site_dashboard(
         trace,
         telemetry=telemetry,
         docs_root=root,
-        task_key=_task_key_from_path(report_path),
+        task_key=EXAMPLE_TASK_KEY,
     )
     (site / "dashboard.html").write_text(html, encoding="utf-8")
     index_path.write_text(html, encoding="utf-8")

@@ -29,6 +29,8 @@ class EpisodeTrace(BaseModel):
     final_reasoning: str = ""
     reward: float | None = None
     gate: str = ""
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    harness: str = ""
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [

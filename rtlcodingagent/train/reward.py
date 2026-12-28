@@ -10,20 +10,23 @@ See docs/reward-design.md.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 
 from prometheus_client import REGISTRY, Counter, push_to_gateway
 
+from rtlcodingagent.env_utils import env_value
 from rtlcodingagent.sandbox.client import Sandbox
 from rtlcodingagent.telemetry.opentelemetry_tracing import record_span
 
+logger = logging.getLogger(__name__)
 _CACHE: dict[tuple, tuple[float, str]] = {}
 _SB = Sandbox()
 DISAGREE = Counter("reward_dual_sim_disagree_total", "dual-simulator disagreements")
 
-W_SYN = float(os.environ.get("REWARD_W_SYN", "0.2"))
-W_FUN = float(os.environ.get("REWARD_W_FUN", "0.5"))
-W_PPA = float(os.environ.get("REWARD_W_PPA", "0.3"))
+W_SYN = float(env_value("REWARD_W_SYN", "0.2"))
+W_FUN = float(env_value("REWARD_W_FUN", "0.5"))
+W_PPA = float(env_value("REWARD_W_PPA", "0.3"))
 
 
 def _weights(use_ppa: bool) -> tuple[float, float, float]:
@@ -45,6 +48,8 @@ def _pass_frac(r) -> float:
 
 def _ppa_score(ppa, target: dict) -> float:
     """Target-relative scores: meeting the task target scores 1, worse decays continuously."""
+    if not getattr(ppa, "ok", True):
+        return 0.0
     clock = target.get("clock_ns", 10.0)
     timing = 1.0 if ppa.wns_ns >= 0 else max(0.0, 1.0 + ppa.wns_ns / clock)
     area = min(1.0, target.get("area_um2", 1000.0) / ppa.area) if ppa.area > 0 else 0.0
@@ -54,20 +59,22 @@ def _ppa_score(ppa, target: dict) -> float:
 
 def compute_reward(code: str, task: dict, use_ppa: bool | None = None) -> tuple[float, str]:
     if use_ppa is None:
-        use_ppa = os.environ.get("REWARD_USE_PPA", "0") == "1"
+        use_ppa = env_value("REWARD_USE_PPA", "0") == "1"
     info = task.get("extra_info", {})
     target = info.get("ppa", {})
     w_syn, w_fun, w_ppa = _weights(use_ppa)
+    top = info.get("top") or "dut"
     key = (
         hashlib.sha256(code.encode()).hexdigest(),
         (w_syn, w_fun, w_ppa),
         str(target),
-        str(task.get("reward_model", {}).get("ground_truth"))[:64],
+        str(top),
+        hashlib.sha256(str(task.get("reward_model", {}).get("ground_truth")).encode()).hexdigest(),
+        use_ppa,
     )
     if key in _CACHE:
         return _CACHE[key]
     sources = {"dut.v": code, "test_dut.py": task["reward_model"]["ground_truth"]}
-    top = info.get("top", "dut")
     s_syn, stage = _syntax_score(_SB.compile(sources, top=top))
     s_fun = s_ppa = 0.0
     if s_syn == 1.0:
@@ -77,11 +84,14 @@ def compute_reward(code: str, task: dict, use_ppa: bool | None = None) -> tuple[
         if a.passed != b.passed:
             stage = "disagree"
             DISAGREE.inc()
-            push_to_gateway(
-                os.environ.get("PUSHGATEWAY_URL", "http://localhost:9091"),
-                job="reward",
-                registry=REGISTRY,
-            )
+            try:
+                push_to_gateway(
+                    os.environ.get("PUSHGATEWAY_URL", "http://localhost:9091"),
+                    job="reward",
+                    registry=REGISTRY,
+                )
+            except OSError:
+                logger.debug("metrics pushgateway unreachable; continuing reward")
         elif a.passed and b.passed:
             if use_ppa:
                 ppa = _SB.ppa(
@@ -113,3 +123,46 @@ def compute_reward(code: str, task: dict, use_ppa: bool | None = None) -> tuple[
     out = (total, stage)
     _CACHE[key] = out
     return out
+
+
+def compute_score(
+    data_source: str = "",
+    solution_str: str = "",
+    ground_truth: str = "",
+    extra_info: dict | str | None = None,
+    **kwargs,
+) -> float:
+    """verl `reward.custom_reward_function` entry point wrapping `compute_reward`."""
+    import json
+
+    from rtlcodingagent.harness.agent_loop import extract_rtl
+
+    info: dict = {}
+    if isinstance(extra_info, dict):
+        info.update(extra_info)
+    elif isinstance(extra_info, str) and extra_info.strip():
+        try:
+            parsed = json.loads(extra_info)
+            if isinstance(parsed, dict):
+                info.update(parsed)
+        except json.JSONDecodeError:
+            pass
+    instance_raw = info.get("instance_json")
+    if isinstance(instance_raw, str) and instance_raw.strip():
+        try:
+            inst = json.loads(instance_raw)
+            if isinstance(inst, dict):
+                for key in ("ppa", "top", "clock_ns", "liberty"):
+                    if inst.get(key) not in (None, "") and key not in info:
+                        info[key] = inst[key]
+        except json.JSONDecodeError:
+            pass
+    code = str(kwargs.get("final_rtl") or solution_str or "")
+    if "```" in code and not code.lstrip().startswith("module "):
+        code = extract_rtl(code)
+    task = {
+        "reward_model": {"ground_truth": ground_truth},
+        "extra_info": info,
+    }
+    score, _ = compute_reward(code, task)
+    return float(score)

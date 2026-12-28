@@ -1,9 +1,14 @@
+# GRPO Pro (large-scale MoE/large dense option): Megatron-LM training engine + vLLM async rollout
+# on the MiMo mimo-oss v1 stack (colocate_async, staleness bound 4, group-bound multi-harness).
+# Reward hook is compute_score (float) on the shared reward ladder.
 data:
   train_files: artifacts/rl/train.parquet
   val_files: artifacts/rl/val.parquet
   prompt_key: prompt
-  max_prompt_length: 4096
-  max_response_length: 4096
+  max_prompt_length: 8192
+  max_response_length: 16384
+  train_batch_size: 128
+  gen_batch_size: 128
 actor_rollout_ref:
   model:
     path: artifacts/ckpt/sft-pro
@@ -11,8 +16,11 @@ actor_rollout_ref:
     strategy: megatron
     optim:
       lr: 1.0e-6
-    ppo_mini_batch_size: 128
+    ppo_mini_batch_size: 32
     ppo_micro_batch_size_per_gpu: 1
+    use_rollout_log_probs: true
+    loss_agg_mode: prompt-mean
+    use_kl_loss: false
     megatron:
       tensor_model_parallel_size: 4
       pipeline_model_parallel_size: 2
@@ -22,16 +30,15 @@ actor_rollout_ref:
   rollout:
     name: vllm
     mode: async
-    max_policy_lag: 2
     n: 8
     temperature: 1.0
+    top_p: 1.0
     tensor_model_parallel_size: 4
     enable_expert_parallel: true
     gpu_memory_utilization: 0.7
+    calculate_log_probs: true
+    # Group-bound multi-harness episodes (same harness_registry as grpo.yaml; no agent.loop override)
     agent:
-      # multi-harness dispatch: each row's agent_name picks its harness adapter
-      # (rtlcodingagent loop, mimoagent, pi, mini-swe-agent) - see harness_registry.py
-      loop: rtlcodingagent.harness.harness_registry:run_episode
       max_turns: 6
   ref:
     log_prob_micro_batch_size_per_gpu: 1
@@ -41,12 +48,17 @@ actor_rollout_ref:
       expert_model_parallel_size: 8
 algorithm:
   adv_estimator: grpo
+  group_advantage_by_harness: false
+  filter_groups:
+    enable: true
+    metric: reward
+    max_inflight_gen_batches: 2
   kl_ctrl:
-    kl_coef: 0.001
-reward_model:
+    kl_coef: 0.0
+reward:
   custom_reward_function:
     path: rtlcodingagent/train/reward.py
-    name: compute_reward
+    name: compute_score
 trainer:
   nnodes: 8
   n_gpus_per_node: 8
@@ -54,4 +66,14 @@ trainer:
   save_freq: 50
   test_freq: 25
   project_name: rtlcodingagent
-  experiment_name: grpo-pro
+  experiment_name: grpo-pro-megatron-staleness4
+  use_v1: true
+  v1:
+    trainer_mode: colocate_async
+    colocate_async:
+      num_warmup_batches: 1
+    sampler:
+      max_off_policy_threshold: 4
+      max_off_policy_strategy: drop
+transfer_queue:
+  enable: true

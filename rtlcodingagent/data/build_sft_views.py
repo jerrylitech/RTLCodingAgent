@@ -1,10 +1,10 @@
 """SFT trajectory view: rejection-sampled reasoning + tool-call trajectories.
 
 One teacher trajectory = thinking (reasoning_content), tool calls and tool returns, then the
-final RTL. Each train task is sampled G times (SFT_SAMPLE_G, default 2). A sample is kept only
-when its final RTL passes the task testbench on both Icarus and Verilator; that filter is the
-rejection sampling. The per-task pass count also sets empirical difficulty: G of G easy,
-partial medium, 0 hard. Plain SFT train files cover the no-reasoning baseline.
+final RTL. Main grading samples 8 times per train task at temperature=0.8, top_p=0.8 (Pass@8);
+DIFFICULTY_LOCAL_TEST=1 switches to local Pass@2 (2 easy, 1 medium, 0 hard). A sample is kept
+only when its final RTL passes the task testbench on both Icarus and Verilator. Pass-rate bands
+set difficulty: <0.25 hard, 0.25-0.75 medium, >0.75 easy. Plain SFT train files cover the baseline.
 """
 
 from __future__ import annotations
@@ -18,30 +18,51 @@ from openai import OpenAI
 
 from rtlcodingagent.data import funnel_counters
 from rtlcodingagent.data.normalize import module_name
-from rtlcodingagent.data.task_difficulty import classify_sample_difficulty
+from rtlcodingagent.data.task_difficulty import (
+    PASS8_SAMPLES,
+    PASS8_TEMPERATURE,
+    PASS8_TOP_P,
+    classify_sample_difficulty,
+    difficulty_route,
+)
 from rtlcodingagent.data.task_split import SEED, assign_split
 from rtlcodingagent.data.teacher_client import teacher_client, teacher_extra_body
+from rtlcodingagent.data.teacher_sft import teacher_models
+from rtlcodingagent.env_utils import env_value
 from rtlcodingagent.harness.agent_loop import run_episode
 from rtlcodingagent.sandbox.client import Sandbox
 
 IN = pathlib.Path("artifacts/verified.jsonl")
 OUT = pathlib.Path("artifacts/sft/trajectories/train.jsonl")
 STATS = pathlib.Path("artifacts/sft/trajectory_stats.json")
-G = int(os.environ.get("SFT_SAMPLE_G", "2"))
+G = PASS8_SAMPLES  # default main Pass@8; runtime settings below
+
+
+def sampling_settings() -> tuple[int, float, float]:
+    if os.environ.get("DIFFICULTY_LOCAL_TEST") == "1":
+        return 2, PASS8_TEMPERATURE, PASS8_TOP_P
+    samples = int(
+        os.environ.get(
+            "DIFFICULTY_SAMPLES", str(PASS8_SAMPLES)
+        )
+    )
+    temperature = float(os.environ.get("DIFFICULTY_TEMPERATURE", str(PASS8_TEMPERATURE)))
+    top_p = float(os.environ.get("DIFFICULTY_TOP_P", str(PASS8_TOP_P)))
+    return samples, temperature, top_p
 
 
 def _teacher_model() -> str:
     return (
-        os.environ.get("COT_TEACHER_MODEL")
-        or os.environ.get("TEACHER_MODEL")
-        or "Qwen/Qwen3-Coder-480B-A35B-Instruct"
+        env_value("TEACHER_MODEL")
+        or teacher_models()[0]
     )
 
 
 def _thinking_enabled(model: str) -> dict:
-    if "deepseek" in model.lower():
+    m = model.lower()
+    if "deepseek" in m:
         return {"thinking": {"type": "enabled"}}
-    if "Qwen3" in model:
+    if ("qwen3" in m or "qwen4" in m) and "qwen3-coder" not in m:
         return {"enable_thinking": True}
     return {}
 
@@ -100,6 +121,7 @@ def _trajectory_messages(trace, rec: dict) -> list[dict]:
 def build_task(
     client: OpenAI, model: str, rec: dict, sb: Sandbox, extra_body: dict
 ) -> tuple[list[dict], dict]:
+    n_samples, temperature, top_p = sampling_settings()
     task = {
         "prompt": [{"role": "user", "content": rec["spec"]}],
         "reward_model": {"ground_truth": rec["tb"]},
@@ -110,8 +132,10 @@ def build_task(
         },
     }
     rows: list[dict] = []
-    for g in range(G):
-        trace = run_episode(client, model, task, extra_body=extra_body)
+    for g in range(n_samples):
+        trace = run_episode(
+            client, model, task, extra_body=extra_body, temperature=temperature, top_p=top_p
+        )
         if not trace.final_rtl or not _verified(sb, trace.final_rtl, rec["tb"]):
             continue
         rows.append(
@@ -123,11 +147,15 @@ def build_task(
             }
         )
     passes = len(rows)
+    difficulty = classify_sample_difficulty(passes, n_samples)
     stats = {
-        "samples": G,
+        "samples": n_samples,
         "passes": passes,
-        "pass_rate": passes / G if G else 0.0,
-        "difficulty": classify_sample_difficulty(passes, G),
+        "pass_rate": passes / n_samples if n_samples else 0.0,
+        "difficulty": difficulty,
+        "route": difficulty_route(difficulty),
+        "temperature": temperature,
+        "top_p": top_p,
         "tool_turns": sum(1 for row in rows if any(m.get("tool_calls") for m in row["messages"])),
     }
     return rows, stats
@@ -143,6 +171,7 @@ def main() -> None:
     client, sb = teacher_client(), Sandbox()
     extra_body = {**teacher_extra_body(), **_thinking_enabled(model)}
     OUT.parent.mkdir(parents=True, exist_ok=True)
+    n_samples, _, _ = sampling_settings()
     stats: dict[str, dict] = json.loads(STATS.read_text()) if STATS.exists() else {}
     kept = dropped = 0
     with OUT.open("a") as fo:
@@ -158,7 +187,7 @@ def main() -> None:
             kept += len(rows)
             dropped += task_stats["samples"] - len(rows)
             print(
-                f"sft:trajectories {i}/{len(recs)} {rec['id']} pass={task_stats['passes']}/{G} "
+                f"sft:trajectories {i}/{len(recs)} {rec['id']} pass={task_stats['passes']}/{n_samples} "
                 f"difficulty={task_stats['difficulty']}",
                 file=sys.stderr,
                 flush=True,

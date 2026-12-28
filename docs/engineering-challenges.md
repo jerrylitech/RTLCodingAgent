@@ -34,9 +34,10 @@ contracts the first runs must report against, not results already achieved.
   tasks. Diversity (module families, spec styles), accuracy (verified vs
   claimed), difficulty distribution and task coverage must be measured per
   release — not assumed.
-- **SFT and RL want different slices.** SFT wants plain spec-to-RTL pairs plus
-  rejection-sampled teacher trajectories; RL wants a verifiable task pool with
-  difficulty spread. One pool serving both starves one of them.
+- **SFT and RL want different difficulty slices.** With Pass@8 routing (`0.25-0.75` pass rate),
+  SFT wants cloud-teacher trajectories on hard tasks (and drops tasks no teacher solves); RL wants
+  medium tasks that the student can partially solve. Feeding easy tasks to RL or hard unsolved tasks
+  to SFT starves the run.
 
 ### Key design judgments
 
@@ -60,7 +61,7 @@ contracts the first runs must report against, not results already achieved.
   comes from RTL module declarations; `difficulty` is derived from model pass
   rate or reward distribution (`task_difficulty.py`), never from structure or
   timing labels. `task_split.py` freezes one task-level train/val/test manifest
-  shared by SFT, OPD and RL (`docs/data-splits.md`).
+  shared by SFT, RL and optional post-RL MOPD (`docs/data-splits.md`).
 - **Data value is a measured four-tuple per release**: diversity (module-
   family and style spread), accuracy (dual-sim verified rate), difficulty
   distribution (empirical buckets from rollout evidence), task coverage (task
@@ -110,8 +111,9 @@ contracts the first runs must report against, not results already achieved.
 - **Pinned open bases with ablation switches** (MiMo-V2.6-Flash / Pro
   strategy in `docs/model-selection.md`): name, revision and license recorded;
   thinking-mode and scale are first-class ablation axes.
-- **OPD is a gated ladder rung**: `on_policy_distillation.py`
-  distills only verified traces; KL math unit-tested.
+- **MOPD is optional and runs after RL (off by default)**: `on_policy_distillation.py`
+  distills student rollouts against teacher logprobs; KL math unit-tested. Default training is
+  `SFT -> RL` only.
 - **Tool input goes through contracts.** All model outputs that reach EDA tools go
   through `tool_call_schema.py` (`ToolCall` / `ToolReturn` / `EpisodeTrace`);
   a model never speaks directly to a shell.
@@ -125,7 +127,7 @@ contracts the first runs must report against, not results already achieved.
 ### Expected outcomes and acceptance criteria
 
 - Every model carries name, revision, license and SHA-256 in configs.
-- OPD runs only on verified traces; KL and gate behavior unit-tested
+- Optional post-RL MOPD runs only on verified prompts/traces; KL and gate behavior unit-tested
   (`tests/test_on_policy_distillation.py`).
 - pass@k on recordable baselines is non-regressive when a base or switch
   changes (`gate()` contract).
@@ -165,9 +167,10 @@ contracts the first runs must report against, not results already achieved.
   averaged function score but sets stage `disagree`, blocks PPA and the OPD
   KL bonus, and increments `DISAGREE` (`rtlcodingagent/train/reward.py`); the
   disagreement rate is watched as a reward-hacking alarm (< 1% target).
-- **Ladder of training stages**: SFT (including the rejection-sampled trajectory
-  view) -> OPD -> RLVR (GRPO / DAPO configs), with a pre-registered ablation matrix
-  holding data, harness and eval constant (`docs/training-objectives.md`).
+- **Ladder of training stages**: hard-task cloud teacher SFT (4-bit QLoRA on `Qwen/Qwen3.5-9B`)
+  -> RLVR on student-medium tasks (GRPO / DAPO on group-bound mixed harnesses), plus optional post-RL MOPD model merge
+  (`MOPD_ENABLED=true`, off by default), with a pre-registered ablation matrix holding data,
+  harness and eval constant (`docs/training-objectives.md`).
 - **Process credit at the segment level**: tool_feedback and
   engineer_corrections segments carry the evidence for process rewards;
   outcome rewards alone are not enough for multi-step debugging episodes.
@@ -259,9 +262,10 @@ grpo / grpo_pro / dapo), `rtlcodingagent/eval/pass_at_k_reporter.py`.
   actions — tool feedback — engineer corrections — engineering outcome must be
   the same serialization for simulated episodes and real corrections, or
   mining and training read different worlds.
-- **Framework churn must not move the contract.** Agent loops change fashion
-  (own loop, mimoagent, pi, mini-swe-agent); the episode contract must survive
-  all of them.
+- **Harness protocol drift must not break the contract.** Training mixes three harnesses from
+  mimoagent (`mimo-oss` branch: `mimocode-agent`, `codex-agent`, `cc-agent`) bound per sample group,
+  and upstream tool schemas and message formats can evolve; the episode contract must survive
+  adapter updates.
 
 ### Key design judgments
 
@@ -282,9 +286,11 @@ grpo / grpo_pro / dapo), `rtlcodingagent/eval/pass_at_k_reporter.py`.
   scoped servers and pinned schemas, a skill registry including the
   `phamcuong21478/rtl-skills` (Apache-2.0) RTL/EDA workflow skills, and
   tool-contracts for every callable.
-- **Multi-harness registry**: `harness_registry.py` runs the same contract
-  under several agent loops; `pass_at_k_runner.py` treats the harness as a
-  measurable component.
+- **Group-bound mixed-harness adapter**: `harness_registry.py` runs three white-box mimoagent
+  loops (`mimocode-agent`, `codex-agent`, `cc-agent` from `mimo-oss`) behind shared model adapters,
+  one `EpisodeTrace` and one reward ladder, binding each GRPO group to one harness so intra-group
+  advantage stays apples-to-apples while batches span tool surfaces; `pass_at_k_runner.py`
+  evaluates on the same episode contract.
 - **Platform integration is wiring.** The IC agent product sits
   on top of ordinary engineering systems:
 

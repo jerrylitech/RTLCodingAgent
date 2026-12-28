@@ -89,3 +89,21 @@ def test_cache_hit():
     first = reward.compute_reward("x", TASK)
     assert reward.compute_reward("x", TASK) == first
     assert len(reward._CACHE) == 1
+
+
+def test_ppa_score_zero_when_synthesis_failed():
+    from types import SimpleNamespace as NS
+
+    failed = NS(ok=False, area=0.0, wns_ns=0.0, power_mw=0.0)
+    ok_ppa = NS(ok=True, area=500.0, wns_ns=-1.0, power_mw=2.0)
+    assert reward._ppa_score(failed, {}) == 0.0
+    assert reward._ppa_score(ok_ppa, {}) > 0.0
+
+    class BadPpaSandbox(FakeSandbox):
+        def ppa(self, sources, **kw):
+            return failed
+
+    _with(BadPpaSandbox())
+    r, gate = reward.compute_reward("x-failed-ppa", TASK, use_ppa=True)
+    assert gate == "ppa"
+    assert abs(r - (reward.W_SYN + reward.W_FUN)) < 1e-9

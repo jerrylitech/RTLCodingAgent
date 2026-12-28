@@ -136,3 +136,52 @@ def test_internal_benchmark_must_be_disjoint_from_split():
     overlap_id = manifest([{"id": "ib-1", "split_group": "other"}])
     with pytest.raises(ValueError, match="overlaps training split"):
         validate_disjoint(bench, overlap_id)
+
+
+
+def test_pass8_and_local_pass2_difficulty_and_routing():
+    from rtlcodingagent.data.task_difficulty import (
+        PASS8_SAMPLES,
+        PASS8_TEMPERATURE,
+        PASS8_TOP_P,
+        classify_local_test_difficulty,
+        difficulty_route,
+    )
+
+    assert (PASS8_SAMPLES, PASS8_TEMPERATURE, PASS8_TOP_P) == (8, 0.8, 0.8)
+    for passes in (0, 1):
+        assert classify_sample_difficulty(passes, 8) == "hard"
+    for passes in range(2, 7):
+        assert classify_sample_difficulty(passes, 8) == "medium"
+    for passes in (7, 8):
+        assert classify_sample_difficulty(passes, 8) == "easy"
+
+    assert classify_local_test_difficulty(2) == "easy"
+    assert classify_local_test_difficulty(1) == "medium"
+    assert classify_local_test_difficulty(0) == "hard"
+
+    assert difficulty_route("easy") == "discard"
+    assert difficulty_route("medium") == "rl"
+    assert difficulty_route("hard") == "sft"
+
+
+def test_example_task_asset_is_valid_and_marked_example():
+    from rtlcodingagent.data.grade_difficulty import load_example_task
+    from rtlcodingagent.data.normalize import module_name
+
+    ex = load_example_task()
+    assert ex["id"] == "example" and ex["role"] == "example"
+    assert ex["extra_info"]["role"] == "example"
+    from pathlib import Path
+
+    root = Path("data/examples/example")
+    golden = (root / "example_rr4.v").read_text()
+    tb = (root / "test_example_rr4.py").read_text()
+    assert module_name(golden) == ex["module"] == "example_rr4"
+    assert ex["reward_model"]["ground_truth"] == tb
+    assert ex["difficulty_routing"]["main"] == {
+        "samples": 8,
+        "temperature": 0.8,
+        "top_p": 0.8,
+    }
+    assert ex["difficulty_routing"]["local_test"]["samples"] == 2

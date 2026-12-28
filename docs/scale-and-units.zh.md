@@ -22,8 +22,9 @@
 | normalize + dedup | 3.0e5 | 6e8 | ~2.5 GB | 预期丢弃 15-20% |
 | align + 长度过滤 | 1.5-2e5 | 3-4e8 | ~1.5 GB | 解析器对齐 ok 率目标 >= 80% |
 | 双仿真验证 -> 精选 SFT | 2-5e4 | 0.5-1.5e8 | ~0.3 GB | 通过率 30-50%；3-4e5 次仿真 |
-| SFT 轨迹采样 | 2-5e4 task x G=2 | 生成 2-4e8，保留 ~1-2e8 | ~0.5 GB | 拒绝采样；双仿真验证，通过次数定难度 |
-| RL task 池 | 1-3e3 tasks | - | ~50 MB | 每 task 带 TB + port_meta + PPA 约束 |
+| Pass@8 难度分级 | 2-5e4 候选 task x G=8（temperature=0.8, top_p=0.8） | 学生侧生成约 1.6-4e8 token | ~0.5 GB | 通过率 <0.25 难、0.25-0.75 中、>0.75 易（舍弃）；本地测试 Pass@2 |
+| 难题教师 SFT 轨迹 | 难题子集 x 每位云端教师最多 2 次尝试 | 教师侧生成约 0.5-2e8 token，仅留双仿真通过者 | ~0.3 GB | 百炼教师（`DASHSCOPE_API_KEY`）；所有教师解不出的题丢弃 |
+| RL task 池（仅中等题） | 中等题子集（规划规模约 1-3e3 个 task） | - | ~50 MB | 每 task 带 TB + port_meta + PPA 约束，`agent_name` 取 `mimocode-agent` / `codex-agent` / `cc-agent`（组绑定） |
 | RL rollouts | 1.5e5-6e5 completions | 2e8-8e8 | traces GB 级 | 300-1000 步 x 64 prompts x G=8 x ~1.5k tok；数百沙盒 CPU 小时 |
 | 评测 | ~1e3 tasks x k=10-20 x 3-5 ckpt | 0.5-1.5e8 | ~GB | VerilogEval + RTLLM + CVDP 开源 split |
 | telemetry 每 run | 1e6-1e7 spans | - | metrics 1-3 GB, logs 1-10 GB | retention：metrics 30d, traces 7d, logs 14d |

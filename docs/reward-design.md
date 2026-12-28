@@ -51,11 +51,12 @@ Layer gating: L1 runs only when `S_syn == 1`; L2 runs only when both simulators 
   (`docs/ops-runbook.md`). PPA never runs on disagreement because both simulators must pass all
   tests first.
 - **PPA cannot trade correctness for area**: synthesis/STA only run after both simulators pass,
-  so a smaller-but-wrong design never reaches L2.
+  so a smaller-but-wrong design never reaches L2. Failed synthesis/STA (`ok=False`) scores
+  `S_ppa = 0` rather than reusing an unverified area/timing number.
 - **One syntax tool is not enough to reach function**: a single passing syntax check scores
   `S_syn = 0.5` (0.1 total) and L1 stays closed; both checks must pass.
-- Results cached by `(sha256(code), weights, ppa constraints, TB prefix)`; a cached verdict
-  is reused, never recomputed with different weights.
+- Results cached by `(sha256(code), weights, use_ppa, ppa target, sha256(ground-truth TB))`
+  using full hashes; a cached verdict is reused, never recomputed with different weights or TB.
 
 ## Verification cost
 

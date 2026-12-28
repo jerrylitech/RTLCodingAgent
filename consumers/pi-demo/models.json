@@ -2,5 +2,5 @@
   "provider": "openai-compatible",
   "baseUrl": "http://localhost:8000/v1",
   "apiKey": "local",
-  "model": "XiaomiMiMo/MiMo-V2.6-Flash"
+  "model": "Qwen/Qwen3.5-9B"
 }

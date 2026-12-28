@@ -6,9 +6,9 @@ prompt only; the Teacher scores those exact completion tokens with the reference
 RTL visible as privileged context. The per-token reverse-KL advantage updates a
 LoRA adapter with a completion-only importance-sampling loss.
 
-The local run is intentionally small: one cached 7B 4bit MLX model, a few tasks
-and a couple of completion tokens. It exercises the full objective without
-needing a second served model or NVIDIA VRAM.
+The local run is intentionally small: one cached 4bit MLX model (default
+Qwen3.5-9B-4bit), a few tasks and a couple of completion tokens. It exercises
+the full objective without needing a second served model or NVIDIA VRAM.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_RL = ROOT / "artifacts" / "rl" / "train.parquet"
 DEFAULT_SFT = ROOT / "artifacts" / "sft" / "train.jsonl"
 DEFAULT_OUT = ROOT / "artifacts" / "opd" / "local"
-DEFAULT_MODEL = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+DEFAULT_MODEL = "mlx-community/Qwen3.5-9B-4bit"
 
 STUDENT_SYSTEM = (
     "You are an expert RTL engineer. Respond with synthesizable Verilog for the "
@@ -239,6 +239,11 @@ def run_local_opsd(config: dict) -> dict:
     """Run OPSD or a no-model dry run and write ``opsd_report.json``."""
     rl_rows = read_rows(pathlib.Path(config["rl_file"]))
     sft_rows = read_rows(pathlib.Path(config["sft_file"]))
+    used_sft_fallback = not rl_rows
+    if used_sft_fallback:
+        # Medium RL pool is empty before student Pass@k grading; OPSD mechanism smoke
+        # pairs SFT plain prompts with their own reference RTL instead.
+        rl_rows = sft_rows
     pairs = pair_training_rows(rl_rows, sft_rows)
     max_tasks = max(1, int(config["max_tasks"]))
     tasks = pairs[:max_tasks]
@@ -273,6 +278,10 @@ def run_local_opsd(config: dict) -> dict:
             "sampled-token reverse KL, not full-vocabulary JSD."
         ),
     }
+    if used_sft_fallback:
+        base_report["notes"] += (
+            " RL medium pool is empty before student grading; paired SFT plain prompts as local smoke fallback."
+        )
     if not tasks:
         base_report["ok"] = False
         base_report["error"] = "no RL/SFT prompt pairs matched"

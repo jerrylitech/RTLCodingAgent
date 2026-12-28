@@ -56,8 +56,8 @@ failure makes the judge abstain with `outcome_cause_unavailable`.
 
 Repair suggestions map each fault to the incremental ladder in
 `docs/ops-runbook.md`: Rung 1 harness / verifier / data-rule repair with no
-training, Rung 2 incremental SFT, Rung 3 on-policy distillation (OPD), Rung 4
-RLVR GRPO / DAPO. Unattributed failures never enter training.
+training, Rung 2 incremental SFT, Rung 3 RLVR GRPO / DAPO. Optional post-RL MOPD
+(off by default) is a model-merge step, not a bad-case response rung. Unattributed failures never enter training.
 
 A failure detector is promotable only when it covers more than 1% of failures,
 reaches `ppv_at_pi0` >= 70%, keeps judge adherence >= 90% in completed

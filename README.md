@@ -12,13 +12,18 @@ telemetry-first operations.
 
 data -> model -> training -> inference -> harness -> evaluation -> safety -> operations
 
+Default curriculum and stack:
+- Pass@8 difficulty grading on the student (`Qwen/Qwen3.5-9B`, 8 samples per task at `temperature=0.8`, `top_p=0.8`): medium (`0.25-0.75` pass rate, 2-6 passes of 8) goes to RL, hard (`<0.25`, 0-1 passes) goes to cloud teacher SFT (`qwen4-max`, fallback `qwen3.7-plus`, `DASHSCOPE_API_KEY` filled in repo-root `.env`), easy (`>0.75`) is discarded, and tasks unsolved by all teachers are dropped. Local tests stay Pass@2 (`make grade-difficulty-local`: 2 easy, 1 medium, 0 hard). Difficulty comes ONLY from student rollouts (`artifacts/difficulty/task_grades.json`); historical Pass@2 numbers (`22/26` in `trajectory_stats.json`) are teacher-model rollout stats and never count as student difficulty. Until a student endpoint is served and graded, `Student Pass@k` is `0 / 16` and the medium RL pool / hard teacher SFT pools are 0 rows.
+- Standalone example task `data/examples/example/task.json` (`id: "example"`, top `example_rr4`, golden RTL + cocotb TB) is excluded from train/val/test and graded on its own with `python -m rtlcodingagent.data.grade_difficulty --example`.
+- Training default is single-model `SFT -> RL` (`make train-pipeline` = `train-sft` -> `sft-merge` -> `train-grpo`) with group-bound mixed white-box harnesses (`mimocode-agent` | `codex-agent` | `cc-agent`): a batch mixes harnesses, each GRPO group bound to one harness. GRPO uses MiMo verl async partial rollouts with staleness bound 4 (`trainer.v1` `colocate_async`). OPD runs only after RL as optional MOPD model merging (`MOPD_ENABLED=true make train-mopd`), off by default.
+
 | Stage | Module | Stack |
 |---|---|---|
 | Data | `rtlcodingagent/data/` | HF datasets, git, DuckDB + Parquet, MinHash, slang/verible, dual-sim verification; Ray Data distributed funnel |
-| Model | `docs/model-selection.md` | MiMo-V2.6-Flash (iteration) / MiMo-V2.6-Pro (production), MIT open weights |
-| Training | `rtlcodingagent/train/` | XiaomiMiMo/verl (Ray + FSDP multi-node, Megatron TP/PP/EP for Pro), SFT training set, rejection sampling, on-policy distillation (OPD), GRPO / DAPO, progressive dense rewards (syntax -> function -> PPA) |
+| Model | `docs/model-selection.md` | default student `Qwen/Qwen3.5-9B` (native thinking) with 4-bit QLoRA SFT; optional MiMo-V2.6-Flash / Pro scale-up lines (MIT) |
+| Training | `rtlcodingagent/train/` | hard-task cloud teacher SFT (Alibaba Cloud Model Studio Qwen4 etc.), GRPO / DAPO RL on medium tasks, optional post-RL MOPD model merge (off by default), progressive dense rewards (syntax -> function -> PPA) |
 | Inference | `rtlcodingagent/serve/` | vLLM OpenAI-compatible server (TP / PP / DP + expert parallel, mp or ray executor), shared by rollout / eval / consumers |
-| Harness | `rtlcodingagent/harness/`, `rtlcodingagent/sandbox/` | multi-harness registry (our loop, mimoagent, pi, mini-swe-agent) over one EpisodeTrace, Docker EDA sandbox (Icarus + Verilator + cocotb + Yosys + OpenSTA) |
+| Harness | `rtlcodingagent/harness/`, `rtlcodingagent/sandbox/` | group-bound mixed harnesses `mimocode-agent` \| `codex-agent` \| `cc-agent` from mimoagent (`mimo-oss` branch) over one EpisodeTrace; Docker EDA sandbox or native `make sandbox-local` (Icarus + Verilator + cocotb + Yosys + OpenSTA) |
 | Evaluation | `rtlcodingagent/eval/` | VerilogEval, RTLLM, CVDP (open split), pass@k reporter with failure attribution |
 | Safety | `docs/safety-playbook.md` | pre-release red/blue gates: reward hacking, verifier loopholes, hardware Trojans, contamination checks; layered gates, every attack becomes a regression test |
 | Operations | `rtlcodingagent/telemetry/`, `rtlcodingagent/dashboard/` | OpenTelemetry, Prometheus, Grafana, trace store, eight-stage smoke dashboard with annotation / feedback / test tabs, local feedback collector, data / eval kanban, release gates |
@@ -32,14 +37,17 @@ make sandbox-build     # build the EDA sandbox image
 SANDBOX_REPLICAS=4 make sandbox-up   # verification replica pool
 make telemetry-up      # collector + prometheus + pushgateway + grafana
 make serve             # vLLM endpoint on :8000 (TENSOR_PARALLEL_SIZE / ENABLE_EXPERT_PARALLEL)
-make data              # single-node funnel: ingest -> ... -> split -> distilled views
+make data              # funnel -> split -> Pass@8 grading -> hard teacher SFT -> medium-only RL pool
 make cluster-up        # KubeRay cluster (or deploy/ray/node.sh on each VM)
 make data-ray          # distributed funnel on Ray Data
-make train-sft         # verl SFT on the SFT training set (plain + rejection-sampled trajectory); make ray-sft for multi-node
-make serve-teacher     # OPD teacher endpoint on :8001
-make opd-audit         # student-teacher KL gap: decide whether OPD is worth compute
-make train-opd         # on-policy distillation: dense teacher KL + progressive outcome reward
-make train-grpo        # verl GRPO with verifiable rewards (2 nodes); train-grpo-pro: Megatron 8 nodes
+make teacher-sft-plan  # offline plan check for cloud hard-task teachers (set DASHSCOPE_API_KEY in .env to run)
+make train-sft         # ms-swift 4-bit QLoRA SFT on Qwen/Qwen3.5-9B -> artifacts/ckpt/sft-qlora
+make sft-merge         # merge LoRA into bf16 -> artifacts/ckpt/sft (RL input model)
+make sandbox-local     # native sandbox on 127.0.0.1:8080 (uses ~/homebrew/bin EDA tools + .venv cocotb, no Docker)
+make grade-difficulty  # student Pass@8 grading against STUDENT_BASE_URL (local Pass@2: make grade-difficulty-local)
+make train-grpo        # verl GRPO, group-bound mixed harnesses, staleness-4 async; train-grpo-pro: Megatron 8 nodes
+make train-pipeline    # default pipeline: train-sft -> sft-merge -> train-grpo
+make train-mopd        # optional post-RL MOPD: skips unless MOPD_ENABLED=true
 make eval              # pass@k suites + reporter + regression gate
 make dashboard         # Streamlit kanban: data funnel, eval leaderboard, bad cases
 make smoke             # CPU smoke episode + eight-stage dashboard with annotation / feedback tabs (golden tier)
@@ -71,10 +79,10 @@ Compiler / PrimeTime / UVM simulators) are supported through the adapter contrac
   pain points, key design judgments, human/AI split, acceptance criteria
 - `docs/architecture.md` - components, rollout/verification/training decoupling, sync vs async
 - `docs/distributed.md` - Ray cluster topology, parallelism axes, sizing math, failure modes
-- `docs/tutorial.md` - full walkthrough: clone -> sandbox -> data -> SFT/OPD/RL -> eval -> ops
+- `docs/tutorial.md` - full walkthrough: clone -> sandbox -> data -> SFT/RL (optional MOPD) -> eval -> ops
 - `docs/model-selection.md` - two-line bases, teacher tiers, distillation legality, Pro/Flash relationship
-- `docs/training-objectives.md` - SFT / OPD / RLVR ladder, KL formulation, multi-harness
-  RLVR, MiMo component stack, ablations
+- `docs/training-objectives.md` - SFT / RLVR default ladder, optional post-RL MOPD, KL formulation,
+  group-bound mixed-harness RLVR, staleness-4 async GRPO, MiMo/CodeMidas borrowables, ablations
 - `docs/reward-design.md` - progressive dense reward ladder, anti-hacking, calibration
 - `docs/data-spec.md` - sample schema, port metadata, PPA constraints, splits, SFT distilled views
 - `docs/data-splits.md` - task split manifest, difficulty and module fields, dataset reuse rules
@@ -87,7 +95,7 @@ Compiler / PrimeTime / UVM simulators) are supported through the adapter contrac
 - `docs/context-ontology.md` - ontology, context packs, skill registry, tool contracts
 - `docs/eval-signoff.md` - coverage instrumentation and the open-flow signoff proxy gate
 - `docs/trajectory-schema.md` - six-segment trajectories incl. engineer corrections
-- `docs/smoke-test.md` - local smoke episode: seeded counter task, golden vs 7B rollout tiers, acceptance criteria
+- `docs/smoke-test.md` - local smoke episode: seeded counter task, golden vs 9B rollout tiers, acceptance criteria
 
 Every doc has a Chinese counterpart (`*.zh.md`).
 
@@ -100,9 +108,11 @@ Every doc has a Chinese counterpart (`*.zh.md`).
 - Xiaomi LLM-Core Team. "MiMo-V2-Flash Technical Report." arXiv:2601.02780 (2026).
   Cited for MOPD (multi-teacher on-policy distillation) objectives
   (`docs/training-objectives.md`).
-- [XiaomiMiMo/mimoagent](https://github.com/XiaomiMiMo/mimoagent). Cited for the
-  multi-harness rollout design: white-box loops and black-box coding CLIs composed over one
-  task / environment contract (`rtlcodingagent/harness/harness_registry.py`).
+- [XiaomiMiMo/mimoagent](https://github.com/XiaomiMiMo/mimoagent) (`mimo-oss` branch). Cited for the white-box
+  `MimocodeAgent`, `CodexAgent` and `CCAgent` rollout loops used as the three group-bound RL harnesses
+  (`rtlcodingagent/harness/harness_registry.py`).
+- CodeMidas ([arXiv:2609.22068](https://arxiv.org/abs/2609.22068)). Referenced for hidden-verifier task
+  construction, clean-container reference-fail/pass gating and mixed pass/fail task filtering (`docs/training-objectives.md`).
 - [XiaomiMiMo/MiMo-V2.6-RL-oss](https://huggingface.co/datasets/XiaomiMiMo/MiMo-V2.6-RL-oss)
   (Apache-2.0). Cited for the RL row contract (`agent_name`, `reward_model`, `instance_json`),
   per-instance Docker environments and rule-style verifiers (`docs/data-spec.md`);
@@ -121,8 +131,9 @@ Third-party coding agents consume the served endpoint as ordinary clients:
 - `consumers/mimo-code-demo/` — [MiMo Code](https://github.com/XiaomiMiMo/MiMo-Code): Custom Provider config
 - `consumers/deepseek-harness-demo/` — [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (MIT): custom OpenAI-compatible provider in `cordis.patch.yml`
 
-Pi is also one optional black-box harness among several in multi-harness RL
-(`rtlcodingagent/harness/harness_registry.py`); no component depends on a single consumer.
+All five (including Pi) are downstream consumers of the served model endpoint only, not training
+harnesses; RL training uses the three mimoagent white-box loops in
+`rtlcodingagent/harness/harness_registry.py` (`mimocode-agent`, `codex-agent`, `cc-agent`).
 
 ## License
 

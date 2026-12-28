@@ -8,7 +8,8 @@
 # on each, then on the head:
 #   DISTRIBUTED_EXECUTOR_BACKEND=ray TENSOR_PARALLEL_SIZE=16 bash rtlcodingagent/serve/launch_vllm.sh
 set -euo pipefail
-MODEL="${MODEL:-XiaomiMiMo/MiMo-V2.6-Flash}"
+MODEL="${MODEL:-Qwen/Qwen3.5-9B}"
+REASONING_PARSER="${REASONING_PARSER:-qwen3}"
 TP="${TENSOR_PARALLEL_SIZE:-1}"
 PP="${PIPELINE_PARALLEL_SIZE:-1}"
 DP="${DATA_PARALLEL_SIZE:-1}"
@@ -20,7 +21,16 @@ ARGS=(
   --tensor-parallel-size "$TP" --pipeline-parallel-size "$PP" --data-parallel-size "$DP"
   --distributed-executor-backend "$BACKEND"
   --trust-remote-code --enable-metrics
+  --reasoning-parser "$REASONING_PARSER"
 )
+if [ "${LANGUAGE_MODEL_ONLY:-1}" = "1" ]; then
+  # skip vision encoder for text-only RTL serving to free KV-cache memory
+  ARGS+=(--language-model-only)
+fi
+if [ -n "${EXTRA_VLLM_ARGS:-}" ]; then
+  # shellcheck disable=SC2206
+  ARGS+=($EXTRA_VLLM_ARGS)
+fi
 if [ "${ENABLE_EXPERT_PARALLEL:-0}" = "1" ]; then
   ARGS+=(--enable-expert-parallel)
 fi

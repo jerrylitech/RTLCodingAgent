@@ -32,7 +32,7 @@ flowchart TB
 | 近重去重 / 计数 | Ray actor（`DedupIndex`、`Stats`） | 全局单一视图，所有 worker 查询 | `rtlcodingagent/data/ray_data_funnel.py` |
 | 验证 / PPA | 沙盒副本池 | 水平副本数 x 在途请求数 | `deploy/sandbox/compose.yml`、`SANDBOX_URLS` |
 | SFT | verl `fsdp_sft_trainer` | FSDP 分片 DP，`trainer.nnodes` | `rtlcodingagent/train/configs/sft.yaml` |
-| RL / OPD（Flash） | verl `main_ppo` | FSDP DP + vLLM rollout TP2/EP | `rtlcodingagent/train/configs/grpo.yaml`、`dapo.yaml`、`opd.yaml` |
+| RL / 可选 RL 后 MOPD（默认关） | verl `main_ppo` | FSDP DP + vLLM rollout（稠密学生默认只 TP 不开 EP） | `rtlcodingagent/train/configs/grpo.yaml`、`dapo.yaml`（仅 `MOPD_ENABLED=true` 时加 `opd.yaml`） |
 | RL（Pro） | verl `main_ppo` | Megatron TP4 x PP2 x EP8，8 节点 | `rtlcodingagent/train/configs/grpo_pro.yaml` |
 | SFT（Pro 备选） | ms-swift + DeepSpeed ZeRO-3 | torchrun 多节点 | `rtlcodingagent/train/swift_sft.sh`、`rtlcodingagent/train/configs/zero3.json` |
 | 推理 | vLLM | TP / PP / DP，MoE 开 EP；单机 `mp`、多节点 `ray` | `rtlcodingagent/serve/launch_vllm.sh`、`rtlcodingagent/serve/launch_teacher.sh` |
@@ -57,7 +57,7 @@ flowchart TB
 |---|---|---|---|---|
 | 数据漏斗 | Ray Data `map_batches` | cpu-workers | 无 GPU | 按 Ray Data 队列长度自动扩缩 |
 | SFT | verl FSDP | gpu-workers，整节点分配 | Flash 2 节点 = 16 H100 | 按节点整组申请 8 GPU |
-| RL / OPD | verl Megatron + vLLM rollout | gpu-workers | Flash 2 节点 = 16 H100；Pro 8 节点 = 64 H100 | 整节点分配；教师独立 |
+| RL / 可选 MOPD | verl Megatron + vLLM rollout | gpu-workers | Flash 2 节点 = 16 H100；Pro 8 节点 = 64 H100 | 整节点分配；教师独立 |
 | 推理服务 | vLLM 学生 / 教师 | 推理 GPU 节点组 | 学生 16 GPU；教师 4 GPU | 与训练隔离 |
 | 验证沙盒 | Docker `rtlcodingagent/sim` | Compose 或 Kubernetes CPU 池 | 无 GPU，单副本 4 CPU / 8 GiB | HTTP 扇出；默认 4，示例 8 副本 |
 | 遥测 | OTel / Prometheus / Grafana | Kubernetes CPU 服务 | 无 GPU | 固定小规模 |
@@ -88,7 +88,7 @@ RAY_ROLE=worker RAY_HEAD_IP=10.0.0.1 bash deploy/ray/node.sh   # 每个 worker
 
 ```bash
 make data-ray        # ray job submit ... python -m rtlcodingagent.data.ray_data_funnel
-make ray-grpo        # ray job submit ... python -m verl.trainer.main_ppo --config rtlcodingagent/train/configs/grpo.yaml
+make ray-grpo        # ray job submit ... python -m verl.trainer.main_ppo --config-path rtlcodingagent/train/configs --config-name grpo
 ```
 
 沙盒池（验证是吞吐瓶颈，独立扩缩）：
@@ -123,7 +123,7 @@ export SANDBOX_URLS=http://localhost:8080,http://localhost:8081,...,http://local
 | 分歧率激增 | reward-hacking 或 TB 语义漂移 | `DualSimDisagreement` 告警；隔离 TB 重验（`docs/eda-semantic-delta.zh.md`） |
 | 组内 advantage 全零 | 难任务全组同阶段失败 | 递进 reward 保留部分分（`docs/reward-design.zh.md`）；DAPO `filter_groups` 重采 |
 | head 节点丢失 | GCS 单点 | KubeRay GCS 容错 / 重启；job 从 checkpoint 重提 |
-| 教师 logprob 错位 | chat-template/tokenizer 漂移 | 花 RL 算力前先跑 OPD 审计（`make opd-audit`） |
+| 教师 logprob 错位 | chat-template/tokenizer 漂移 | RL 之后、花可选 MOPD 算力前先跑 KL 审计（`make opd-audit`） |
 
 ## 刻意不做分布式的部分
 
@@ -145,6 +145,6 @@ verl / vLLM 的精确并行键在 kickoff 时按安装版本钉死（与 `rtlcod
 - **统一轨迹表示**：跨 rollout 框架单一 schema。我们的 rollout 记录无论由哪个仿真器或
   教师产生都携带相同字段，因此漏斗计数与坏例挖掘可以直接比较。
 - **训推一致性**：报告把 rollout 与 trainer 之间的 logprob 漂移当作一等故障模式。我们的
-  对应物是 OPD 审计（`make opd-audit`）加 kickoff 版本钉死。
+  对于可选的 RL 后 MOPD，对应物是 RL 后的 KL 审计（`make opd-audit`）加 kickoff 版本钉死。
 
 我们将其作为拓扑的公开先行工作引用；所有配置均不假设他们的规模。

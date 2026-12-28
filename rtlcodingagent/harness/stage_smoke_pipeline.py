@@ -272,7 +272,7 @@ def _run_model_stage(profile: dict) -> dict:
             data = yaml.safe_load(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 parsed_configs.append(path.name)
-    model_id = str(profile.get("model_id", "Qwen/Qwen2.5-Coder-7B-Instruct"))
+    model_id = str(profile.get("model_id", "Qwen/Qwen3.5-9B"))
     return {
         "stage": "model",
         "ok": bool(model_id),

@@ -60,17 +60,20 @@
 
 1. **质量分层决定准入。** 双仿真验证通过：权重 1.0。解析对齐但未验证：权重 0.3。
    原始采集行：不进 SFT，只保留采集视图。
-2. **形态组成（SFT）：** plain / 拒绝采样轨迹 token 占比 50 / 50
-   （起始值）。每行一个 `agent_name`，同一 epoch 内混形态（`docs/training-objectives.md`）。
+2. **形态组成（SFT）：** 运行时默认（`SFT_DATA_MODE=teacher-hard`）用 Pass@8 难题上的云端教师轨迹
+   （`artifacts/sft/teacher_hard/train.jsonl`）。plain / 拒绝采样轨迹 50 / 50 的起始配比（以及
+   `data/dataset-budget.yaml` 中的 `sft_form_token_share`）对应规划规模与本地 Pass@2
+   （`SFT_DATA_MODE=local-pass2`）预算视图。每条 RL 行带一个 `agent_name`，在 `mimocode-agent`、
+   `codex-agent`、`cc-agent` 间轮转并按 GRPO 组绑定（见 `docs/training-objectives.zh.md`）。
 3. **子集上限与下限。** 单一子集不超过 SFT token 的 40%（CodeV 1.65e5 行的自然占比
    ~43%，压到上限）；行数 ≥ 2e4 的子集保 5% 下限。上下限通过降采样 / 重复实现，
    单行重复不超过 10 个 epoch。
 4. **精选上采样。** 2-5e4 双仿真验证样本提到 SFT token 的 20-30%；这些行带可执行
    testbench 监督，正是开放指令集普遍缺的信号。
-5. **SFT 轨迹视图。** 拒绝采样保留的教师轨迹（仅双仿真验证通过）作为第二个视图
-   并入 SFT 训练集；保留率就是配比旋钮，不引入新源
-   （`rtlcodingagent/data/build_sft_views.py`）。
-6. **RL 任务配比。** 按任务分类桶计数（`docs/ic-task-taxonomy.md`），起始值：
+5. **SFT 轨迹视图。** 难题教师轨迹（百炼云端教师跑 Pass@8 难题 train 任务，仅保留双仿真验证通过者，
+   全教师失败的题丢弃）是默认 SFT 轨迹来源（`rtlcodingagent/data/teacher_sft.py`）；本地拒绝采样
+   （`build_sft_views.py`）提供本地 Pass@2 视图。
+6. **RL 任务配比。** 只收 Pass@8 中等题（易题舍弃、难题转 SFT）；按任务分类桶计数（`docs/ic-task-taxonomy.md`），起始值：
    DE 60% / DV 20% / SYN+STA 15% / 其余桶 5%；每个准入桶保 5% 下限。每 prompt
    rollout 组 G=8；奖励塑形见 `docs/reward-design.md`。
 7. **难例加权。** 挖出的人审难例任务以 2x 采样权重进 RL 池，持续一个训练周期后

@@ -15,6 +15,18 @@ event store, not a separate source of truth.
   depth and sim walltime p95, reward mean/std and gate pass rates, eval pass@k over time.
 - Trace store: span trees batched to Parquet (`artifacts/traces/`) for SQL bad-case mining.
 
+## Secrets and native local sandbox
+
+- Put `DASHSCOPE_API_KEY=` in repo-root `.env` (gitignored; never commit or print it). Shell exports
+  override `.env`. `make` includes `.env`, and `rtlcodingagent/env_utils.py:env_value` reads `.env`
+  for direct `python -m ...` calls too (`RTLCODINGAGENT_DOTENV` overrides the path, used by tests).
+  Bailian OpenAI-compatible base URL comes from `DASHSCOPE_COMPATIBLE_BASE_URL` (default
+  `https://dashscope.aliyuncs.com/compatible-mode/v1`).
+- Without Docker, `make sandbox-local` runs the sandbox on `127.0.0.1:8080` (`LOCAL_SANDBOX_PORT`),
+  prepending `.venv/bin` (cocotb) and `LOCAL_EDA_BIN` (default `$(HOME)/homebrew/bin`) to `PATH` for
+  `iverilog` / `verilator` / `yosys` / `sta`. `SANDBOX_PROM_PORT` (default `9100`) changes the Prometheus
+  port; reward Pushgateway push failures are logged at debug and ignored.
+
 ## SLOs and alerts (`rtlcodingagent/telemetry/alerts.yml`)
 
 | Signal | SLO | Alert |
@@ -60,13 +72,13 @@ support. Capable-but-unstable failures (correct construct in support, wrong
 frequency) with mechanically checkable rewards and a pool of tasks go to RL
 first. Hard-case RL on a handful of episodes overfits those episodes, so RL
 opens at pool scale or with templated variants, never on the twenty raw bad
-cases. Partial correctness with a verifier enters incremental SFT through the
-rejection-sampled trajectory view; tool-contract bugs are not trained at all.
+cases. Partial correctness with a verifier enters incremental SFT through a
+verified trajectory view (hard-task teacher SFT or local Pass@2 rejection sampling); tool-contract bugs are not trained at all.
 
 | Rung | Fix class | When | Cost |
 |---|---|---|---|
 | 1. data rule / contract | wrong labels, missing fields, tool contract bug | always first | hours, no training |
-| 2. incremental SFT | knowledge-shaped gaps (missing patterns, format drift) and verifier-checked partial fixes via the rejection-sampled trajectory view | recurs after rung 1 | one SFT pass, human-reviewed + current mix |
+| 2. incremental SFT | knowledge-shaped gaps (missing patterns, format drift) and verifier-checked partial fixes via verified trajectory views | recurs after rung 1 | one SFT pass, human-reviewed + current mix |
 | 3. RL (GRPO/DAPO) | exploration / credit-assignment failures with verifiable reward (sim gates, PPA constraints) | capability-shaped, reward is checkable | one RL cycle on the mined tasks |
 
 - Never train on unattributed failures; attribution (planning / tool / params /

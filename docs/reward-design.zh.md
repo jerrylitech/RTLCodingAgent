@@ -45,11 +45,12 @@ REWARD_USE_PPA=0: w_ppa=0，R 封顶 0.7（不做重归一化；GRPO 在每个 p
   stage 置为 `disagree`，递增 `reward_dual_sim_disagree_total` 并推送 pushgateway；
   Alertmanager 提 ticket，运维 SLO 要求分歧率 < 1%（`docs/ops-runbook.zh.md`）。PPA
   在分歧时不运行，因为需要两个仿真器都通过全部测试。
-- **PPA 不能拿正确性换面积**：综合/STA 只在双仿真全部通过后运行，更小但错误的设计到不了 L2。
+- **PPA 不能拿正确性换面积**：综合/STA 只在双仿真全部通过后运行，更小但错误的设计到不了 L2；
+  综合/STA 失败（`ok=False`）时 `S_ppa = 0`，不会采信未验证成功的面积/时序数值。
 - **单个语法工具不足以进入功能层**：只有一个语法检查通过时 `S_syn = 0.5`（总奖励 0.1），
   L1 仍关闭；两个检查都必须通过。
-- 结果按 `(sha256(code), 权重, ppa 约束, TB 前缀)` 缓存；缓存判定直接复用，不会用不同权重
-  重算。
+- 结果按 `(sha256(code), 权重, use_ppa, ppa 目标, sha256(参考测试台))` 完整哈希缓存；
+  缓存判定直接复用，不会用不同权重或不同测试台重算。
 
 ## 验证成本
 

@@ -25,8 +25,9 @@ tokens; one curated RTL sample (spec + RTL + TB) ~= 2-4k tokens.
 | normalize + dedup | 3.0e5 | 6e8 | ~2.5 GB | expect 15-20% drop |
 | align + length filter | 1.5-2e5 | 3-4e8 | ~1.5 GB | parser-based alignment ok-rate target >= 80% |
 | dual-sim verify -> curated SFT | 2-5e4 | 0.5-1.5e8 | ~0.3 GB | 30-50% pass; 3-4e5 simulator runs |
-| SFT trajectory sampling | 2-5e4 tasks x G=2 | 2-4e8 generated, ~1-2e8 kept | ~0.5 GB | rejection-sampled; dual-sim verified, pass count sets difficulty |
-| RL task pool | 1-3e3 tasks | - | ~50 MB | TB + port_meta + PPA constraints per task |
+| Pass@8 difficulty grading | 2-5e4 candidate tasks x G=8 (temperature=0.8, top_p=0.8) | ~1.6-4e8 student tokens generated | ~0.5 GB | pass rate <0.25 hard, 0.25-0.75 medium, >0.75 easy (discarded); local test Pass@2 |
+| Hard-task teacher SFT trajectories | hard subset x up to 2 attempts per cloud teacher | ~0.5-2e8 teacher tokens, kept only dual-sim verified | ~0.3 GB | Alibaba Cloud Model Studio teachers (`DASHSCOPE_API_KEY`); tasks no teacher solves dropped |
+| RL task pool (medium only) | medium subset (~1-3e3 tasks at scale) | - | ~50 MB | TB + port_meta + PPA constraints per task, `agent_name` in `mimocode-agent` / `codex-agent` / `cc-agent` (group-bound) |
 | RL rollouts | 1.5e5-6e5 completions | 2e8-8e8 | traces ~GB | 300-1000 steps x 64 prompts x G=8 x ~1.5k tok; hundreds of sandbox CPU-hours |
 | evaluation | ~1e3 tasks x k=10-20 x 3-5 ckpt | 0.5-1.5e8 | ~GB | VerilogEval + RTLLM + CVDP open split |
 | telemetry per run | 1e6-1e7 spans | - | metrics 1-3 GB, logs 1-10 GB | retention: metrics 30d, traces 7d, logs 14d |

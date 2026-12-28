@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -20,13 +21,20 @@ from rtlcodingagent.sandbox.verilator_coverage import parse_verilator_coverage
 from rtlcodingagent.telemetry.opentelemetry_tracing import setup
 
 setup("sandbox")
-start_http_server(9100)
+try:
+    start_http_server(int(os.environ.get("SANDBOX_PROM_PORT", "9100")))
+except OSError:
+    pass
 app = FastAPI(title="rtlcodingagent sandbox")
 
 SIM_WALLTIME = Histogram("sandbox_sim_walltime_seconds", "sim walltime", ["simulator"])
 SIM_TIMEOUTS = Counter("sandbox_timeouts_total", "timed out runs", ["stage"])
 GATE_PASS = Counter("sandbox_gate_pass_total", "gate passes", ["gate"])
-PPA_DIR = pathlib.Path(os.environ.get("SANDBOX_PDK_DIR", "/opt/pdk"))
+_BUNDLED_PPA_DIR = pathlib.Path(__file__).with_name("pdk")
+PPA_DIR = pathlib.Path(
+    os.environ.get("SANDBOX_PDK_DIR")
+    or ("/opt/pdk" if pathlib.Path("/opt/pdk").is_dir() else str(_BUNDLED_PPA_DIR))
+)
 MAKEFILE_TEMPLATE = pathlib.Path(__file__).with_name("Makefile.cocotb")
 
 
@@ -69,20 +77,31 @@ def _last_float(line: str) -> float | None:
     return None
 
 
-def _violated_slack(line: str) -> float | None:
-    m = re.search(r"(-?\d+(?:\.\d+)?)\s+slack\s+\(VIOLATED\)", line)
+def _reported_slack(line: str) -> float | None:
+    m = re.search(r"(-?\d+(?:\.\d+)?)\s+slack\s+\((?:VIOLATED|MET)\)", line)
     return float(m.group(1)) if m else None
 
 
 def _run(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[int, str]:
+    p = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        p = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
-        )
-        return p.returncode, p.stdout + p.stderr
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out or ""
     except subprocess.TimeoutExpired:
         SIM_TIMEOUTS.labels(stage=cmd[0]).inc()
-        return 124, "timeout"
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            p.kill()
+        out, _ = p.communicate()
+        return 124, (out or "")[-4000:] + "\ntimeout"
 
 
 @app.get("/healthz")
@@ -96,7 +115,9 @@ def compile_(req: CompileReq) -> dict:
     hdl = _hdl(req.sources)
     try:
         rc, log = _run(["iverilog", "-g2012", "-o", "dut.vvp", *hdl], wd, 30)
-        _rc2, log2 = _run(["verilator", "--lint-only", "--top-module", req.top, *hdl], wd, 30)
+        _rc2, log2 = _run(
+            ["verilator", "--lint-only", "-Wno-fatal", "--top-module", req.top, *hdl], wd, 30
+        )
         parse_errors = log.count("syntax error")
         compile_errors = log.count("error:")
         elab_errors = log2.count("%Error")
@@ -124,10 +145,28 @@ def sim(req: SimReq) -> dict:
     shutil.copy(MAKEFILE_TEMPLATE, wd / "Makefile")
     cov_file = wd / "coverage.dat"
     cov_args: list[str] = []
+    extra_args = ["-Wno-fatal"] if req.simulator == "verilator" else []
     if req.coverage and req.simulator == "verilator":
-        cov_args = ["EXTRA_ARGS=--coverage", f"SIM_ARGS=+verilator+coverage+file+{cov_file.name}"]
+        extra_args.append("--coverage")
+        cov_args.append(f"SIM_ARGS=+verilator+coverage+file+{cov_file.name}")
+    if extra_args:
+        cov_args.append(f"EXTRA_ARGS={' '.join(extra_args)}")
     t0 = time.time()
     try:
+        test_files = sorted(
+            k for k in req.sources if pathlib.PurePosixPath(k).name.startswith("test") and k.endswith(".py")
+        )
+        if not test_files:
+            return {
+                "passed": False,
+                "tests": 0,
+                "failures": 0,
+                "walltime_s": 0.0,
+                "log": "No test*.py testbench file provided in sources",
+                "simulator": req.simulator,
+                "semantic_mode": "4-state" if req.simulator == "icarus" else "2-state",
+                "coverage": None,
+            }
         rc, log = _run(
             [
                 "make",
@@ -135,7 +174,7 @@ def sim(req: SimReq) -> dict:
                 "Makefile",
                 f"SIM={req.simulator}",
                 f"TOPLEVEL={req.top}",
-                f"MODULE={pathlib.Path(next(k for k in req.sources if k.startswith('test'))).stem}",
+                f"MODULE={pathlib.Path(test_files[0]).stem}",
                 f"VERILOG_SOURCES={' '.join(_hdl(req.sources))}",
                 *cov_args,
             ],
@@ -172,7 +211,7 @@ def ppa(req: PPAReq) -> dict:
                 "yosys",
                 "-p",
                 (
-                    f"read_verilog {' '.join(_hdl(req.sources))}; synth -top {req.top}; "
+                    f"read_verilog -sv {' '.join(_hdl(req.sources))}; synth -top {req.top}; "
                     f"dfflibmap -liberty {lib}; abc -liberty {lib}; stat -liberty {lib}; "
                     f"write_verilog netlist.v"
                 ),
@@ -185,7 +224,11 @@ def ppa(req: PPAReq) -> dict:
             if "Chip area for module" in line:
                 area = float(line.split(":")[-1].strip())
         sdc = wd / "c.sdc"
-        sdc.write_text(f"create_clock -name clk -period {req.clock_ns} [get_ports clk]\n")
+        sdc.write_text(
+            "if {[llength [get_ports -quiet clk]] > 0} {\n"
+            f"  create_clock -name clk -period {req.clock_ns} [get_ports clk]\n"
+            "}\n"
+        )
         sta_tcl = wd / "sta.tcl"
         activity_cmd = f"read_saif {req.activity}" if req.activity else ""
         sta_tcl.write_text(
@@ -193,19 +236,24 @@ def ppa(req: PPAReq) -> dict:
             f"read_sdc c.sdc\n{activity_cmd}\nreport_checks\nreport_power\n"
         )
         rc2, log2 = _run(["sta", "-exit", "sta.tcl"], wd, 120)
+        slacks: list[float] = []
         wns = power = 0.0
         for line in log2.splitlines():
-            slack = _violated_slack(line)
+            slack = _reported_slack(line)
             if slack is not None:
-                wns = slack
+                slacks.append(slack)
             if line.strip().startswith("Total") and "Power" not in line:
                 total = _last_float(line)
                 # sta report_power prints watts; the PPA contract is mW.
                 if total is not None:
                     power = total * 1000.0
-        if rc == 0 and rc2 == 0:
+        if slacks:
+            wns = min(slacks)
+        ok = bool(rc == 0 and rc2 == 0 and area > 0 and "ERROR:" not in log)
+        if ok:
             GATE_PASS.labels(gate="ppa").inc()
         return {
+            "ok": ok,
             "area": area,
             "wns_ns": wns,
             "power_mw": power,

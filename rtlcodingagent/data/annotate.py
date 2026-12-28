@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import sys
 
@@ -16,6 +15,8 @@ from rtlcodingagent.data.instruction_spec import (
 )
 from rtlcodingagent.data.normalize import module_name
 from rtlcodingagent.data.teacher_client import teacher_client, teacher_extra_body
+from rtlcodingagent.data.teacher_sft import teacher_models
+from rtlcodingagent.env_utils import env_value
 
 IN = pathlib.Path("artifacts/deduped.jsonl")
 OUT = pathlib.Path("artifacts/annotated.jsonl")
@@ -34,7 +35,7 @@ def _chat(client, model: str, prompt: str) -> str:
         client.chat.completions.create(
             model=model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=int(os.environ.get("TEACHER_MAX_TOKENS", "8192")),
+            max_tokens=int(env_value("TEACHER_MAX_TOKENS", "8192")),
             extra_body=teacher_extra_body(),
         )
         .choices[0]
@@ -60,7 +61,7 @@ def _existing(path: pathlib.Path) -> tuple[list[str], set[str]]:
 
 def main() -> None:
     client = teacher_client()
-    model = os.environ.get("TEACHER_MODEL", "Qwen/Qwen3-Coder-480B-A35B-Instruct")
+    model = env_value("TEACHER_MODEL") or teacher_models()[0]
     existing, done = _existing(OUT)
     kept, dropped = len(existing), 0
     with IN.open() as fi, OUT.open("w") as fo:

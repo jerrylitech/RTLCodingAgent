@@ -34,6 +34,7 @@ class SimResult:
 
 @dataclass
 class PPAResult:
+    ok: bool = True
     area: float = 0.0
     wns_ns: float = 0.0
     power_mw: float = 0.0

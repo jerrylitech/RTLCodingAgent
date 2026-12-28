@@ -64,9 +64,12 @@ ablation plan in `docs/training-objectives.md` replaces them.
 1. **Quality tiers decide eligibility.** dual-sim verified: weight 1.0.
    parser-aligned but unverified: weight 0.3. raw ingest rows: excluded from SFT,
    kept only as the ingest view.
-2. **Form composition (SFT):** plain / rejection-sampled trajectory token shares 50 / 50
-   (starting value). One `agent_name` per row, forms mixed within an epoch
-   (`docs/training-objectives.md`).
+2. **Form composition (SFT):** the runtime default (`SFT_DATA_MODE=teacher-hard`) trains on
+   Pass@8-hard cloud-teacher trajectories (`artifacts/sft/teacher_hard/train.jsonl`). The plain /
+   rejection-sampled trajectory token mix (50 / 50 starting value, and `sft_form_token_share` in
+   `data/dataset-budget.yaml`) applies to plan-scale and local Pass@2 (`SFT_DATA_MODE=local-pass2`)
+   budgets. Each RL row carries one `agent_name` rotating across `mimocode-agent`, `codex-agent`,
+   `cc-agent`, group-bound per GRPO group (`docs/training-objectives.md`).
 3. **Source caps and floors.** no single subset exceeds 40% of SFT tokens (CodeV
    at 1.65e5 rows is capped from its natural ~43%); every subset with >= 2e4 rows
    gets a 5% floor. Caps and floors are applied by downsampling / repetition,
@@ -74,10 +77,11 @@ ablation plan in `docs/training-objectives.md` replaces them.
 4. **Curated upsample.** the 2-5e4 dual-sim verified samples are raised to 20-30%
    of SFT tokens; these rows carry the executable testbench supervision that the
    open instruction sets mostly lack.
-5. **SFT trajectory view.** rejection-sampled teacher trajectories (dual-sim verified only)
-   enter the SFT training set as the second view; kept share is the mix knob, not a new source
-   (`rtlcodingagent/data/build_sft_views.py`).
-6. **RL task mix.** task counts by taxonomy bucket (`docs/ic-task-taxonomy.md`),
+5. **SFT trajectory view.** hard-task teacher trajectories (cloud teachers on Pass@8-hard train
+   tasks, dual-sim verified only, unsolved tasks dropped) are the default SFT trajectory source
+   (`rtlcodingagent/data/teacher_sft.py`); local rejection sampling (`build_sft_views.py`) provides
+   the Pass@2 local view.
+6. **RL task mix.** medium Pass@8 tasks only (easy discarded, hard routed to SFT); counts by taxonomy bucket (`docs/ic-task-taxonomy.md`),
    starting values: DE 60% / DV 20% / SYN+STA 15% / other buckets 5%; every
    admitted bucket keeps a 5% floor. Rollout groups G=8 per prompt; reward
    shaping follows `docs/reward-design.md`.

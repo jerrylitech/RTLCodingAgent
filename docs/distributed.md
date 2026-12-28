@@ -32,7 +32,7 @@ flowchart TB
 | Near-dup / counters | Ray actors (`DedupIndex`, `Stats`) | one shared view, all workers query | `rtlcodingagent/data/ray_data_funnel.py` |
 | Verification / PPA | sandbox replica pool | horizontal replicas x in-flight requests | `deploy/sandbox/compose.yml`, `SANDBOX_URLS` |
 | SFT | verl `fsdp_sft_trainer` | FSDP shard DP, `trainer.nnodes` | `rtlcodingagent/train/configs/sft.yaml` |
-| RL / OPD (Flash) | verl `main_ppo` | FSDP DP + vLLM rollout TP2/EP | `rtlcodingagent/train/configs/grpo.yaml`, `dapo.yaml`, `opd.yaml` |
+| RL / optional post-RL MOPD (off by default) | verl `main_ppo` | FSDP DP + vLLM rollout (dense student TP without EP by default) | `rtlcodingagent/train/configs/grpo.yaml`, `dapo.yaml` (`opd.yaml` only if `MOPD_ENABLED=true`) |
 | RL (Pro) | verl `main_ppo` | Megatron TP4 x PP2 x EP8, 8 nodes | `rtlcodingagent/train/configs/grpo_pro.yaml` |
 | SFT (Pro alt) | ms-swift + DeepSpeed ZeRO-3 | torchrun multi-node | `rtlcodingagent/train/swift_sft.sh`, `rtlcodingagent/train/configs/zero3.json` |
 | Inference | vLLM | TP / PP / DP, EP for MoE; `mp` single-node, `ray` multi-node | `rtlcodingagent/serve/launch_vllm.sh`, `rtlcodingagent/serve/launch_teacher.sh` |
@@ -57,7 +57,7 @@ flowchart TB
 |---|---|---|---|---|
 | Data funnel | Ray Data `map_batches` | cpu-workers | no GPU | autoscaled by Ray Data queue depth |
 | SFT | verl FSDP | gpu-workers, one whole node per job | Flash 2 nodes = 16 H100 | gang allocate 8 GPUs per node |
-| RL / OPD | verl Megatron + vLLM rollout | gpu-workers | Flash 2 nodes = 16 H100; Pro 8 nodes = 64 H100 | whole-node allocation; teacher separate |
+| RL / optional MOPD | verl Megatron + vLLM rollout | gpu-workers | Flash 2 nodes = 16 H100; Pro 8 nodes = 64 H100 | whole-node allocation; teacher separate |
 | Inference serving | vLLM student / teacher | serving GPU node group | student 16 GPUs; teacher 4 GPUs | kept separate from training |
 | Verification sandbox | Docker `rtlcodingagent/sim` | Compose or Kubernetes CPU pool | no GPU, 4 CPU / 8 GiB per replica | HTTP fan-out; default 4, example 8 replicas |
 | Telemetry | OTel / Prometheus / Grafana | Kubernetes CPU services | no GPU | fixed small footprint |
@@ -90,7 +90,7 @@ Submit any entrypoint as a Ray job (driver on the head, workers across the clust
 
 ```bash
 make data-ray        # ray job submit ... python -m rtlcodingagent.data.ray_data_funnel
-make ray-grpo        # ray job submit ... python -m verl.trainer.main_ppo --config rtlcodingagent/train/configs/grpo.yaml
+make ray-grpo        # ray job submit ... python -m verl.trainer.main_ppo --config-path rtlcodingagent/train/configs --config-name grpo
 ```
 
 Sandbox pool (verification is the throughput bottleneck, scale it independently):
@@ -126,7 +126,7 @@ export SANDBOX_URLS=http://localhost:8080,http://localhost:8081,...,http://local
 | Disagreement spike | reward-hacking or TB semantic drift | `DualSimDisagreement` alert; quarantine TBs, re-verify (`docs/eda-semantic-delta.md`) |
 | All-zero advantage groups | hard task, whole group fails at same stage | progressive reward keeps partial credit (`docs/reward-design.md`); DAPO `filter_groups` resamples |
 | Head node loss | GCS single point | KubeRay GCS fault tolerance / restart; jobs resubmit from checkpoints |
-| Teacher logprob misalignment | chat-template/tokenizer drift | OPD audit (`make opd-audit`) before spending RL compute |
+| Teacher logprob misalignment | chat-template/tokenizer drift | MOPD/OPD audit (`make opd-audit`) after RL and before spending optional MOPD compute |
 
 ## What is deliberately NOT distributed
 
@@ -153,7 +153,7 @@ the large-scale end of the same architecture family we use:
   rollout records carry the same fields regardless of which simulator or teacher produced
   them, so the funnel counters and bad-case mining stay comparable.
 - **Training-inference consistency**: the report treats logprob drift between rollout and
-  trainer as a first-class failure mode. Our counterpart is the OPD audit
-  (`make opd-audit`) plus version pinning at kickoff.
+  trainer as a first-class failure mode. For optional post-RL MOPD, our counterpart is the KL audit
+  (`make opd-audit`, run after RL) plus version pinning at kickoff.
 
 We cite it as public prior art for the topology; none of our configs assume their scale.
